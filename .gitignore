@@ -1,0 +1,6 @@
+# 所有產出（影片、音訊、字幕）
+output/
+
+# macOS
+.DS_Store
+
