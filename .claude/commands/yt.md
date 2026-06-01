@@ -107,7 +107,7 @@ caffeinate -i mlx_whisper "audio_<id>.wav" \
 curl -s http://localhost:11434 | grep -q "running" && echo "OK" || echo "請先啟動 Ollama"
 
 # 執行翻譯（自動處理幻覺合併、支援中斷續傳）
-python3 translate_srt.py <vocals_<id>.srt 或 audio_<id>.srt>
+python3 scripts/translate_srt.py <vocals_<id>.srt 或 audio_<id>.srt>
 ```
 
 翻譯完成後，執行簡繁轉換確保全為繁體：

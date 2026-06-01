@@ -19,9 +19,9 @@ ffmpeg 輸出的 `audio_<id>.wav` 是 16kHz，但 demucs（htdemucs）需要 44.
 
 ### whisper 幻覺處理
 演唱會、音樂活動等有大量背景音樂的影片，whisper 會產生重複幻覺音節。
-`translate_srt.py` 會自動偵測（同一詞重複 ≥8 次）並合併為一條 `（音樂）`，無需手動處理。
+`scripts/translate_srt.py` 會自動偵測（同一詞重複 ≥8 次）並合併為一條 `（音樂）`，無需手動處理。
 
 ### 翻譯工具
-使用 `translate_srt.py` + Ollama（qwen2.5:7b）本機翻譯。
+使用 `scripts/translate_srt.py` + Ollama（qwen2.5:7b）本機翻譯。
 - Ollama 需在背景執行（Mac app 自動啟動，或 `brew services start ollama`）
 - 翻譯後用 `opencc`（s2tw）做簡繁轉換，確保全為繁體中文
