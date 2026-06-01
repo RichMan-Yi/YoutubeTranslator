@@ -1,4 +1,4 @@
-從使用者訊息中取得 YouTube URL。若訊息中未包含 URL，詢問使用者後再繼續。
+從使用者訊息中取得影片 URL（支援 YouTube、Bilibili）。若訊息中未包含 URL，詢問使用者後再繼續。
 
 取得 URL 後，依序執行以下步驟。每個步驟完成後再繼續下一步，不要一次全部執行。
 
@@ -10,7 +10,9 @@
 yt-dlp -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "%(title)s.%(ext)s" "<URL>"
 ```
 
-記錄下載後的檔名（含副檔名）與影片 ID（URL 中 `v=` 後的部分）。
+記錄下載後的檔名（含副檔名）與影片 ID：
+- YouTube：URL 中 `v=` 後的部分（如 `dQw4w9WgXcQ`）
+- Bilibili：URL 中的 `BV` 開頭字串（如 `BV1bGVL64Ept`）
 
 ---
 
@@ -98,13 +100,31 @@ caffeinate -i mlx_whisper "audio_<id>.wav" \
 
 ## 步驟 6｜翻譯字幕
 
-讀取 `.srt` 檔，逐條翻譯成繁體中文：
+使用本機 Ollama 翻譯（需先確認 Ollama 在背景執行）：
 
-- 一般對話、旁白：直接翻譯
-- 連續重複的幻覺音節（如「이 영상은」×14、「ㅋㅋㅋ...」、「!」×13）：多條合併為一條 `（音樂）`，時間碼取首條開始、末條結束
-- 保留英文歌詞或英文句子原樣，不強制翻譯
+```bash
+# 確認 Ollama 有在跑
+curl -s http://localhost:11434 | grep -q "running" && echo "OK" || echo "請先啟動 Ollama"
 
-輸出為 `<影片檔名>.zh-Hant.srt`，放在目前目錄。
+# 執行翻譯（自動處理幻覺合併、支援中斷續傳）
+python3 translate_srt.py <vocals_<id>.srt 或 audio_<id>.srt>
+```
+
+翻譯完成後，執行簡繁轉換確保全為繁體：
+
+```python
+python3 -c "
+import opencc, sys
+f = sys.argv[1]
+cc = opencc.OpenCC('s2tw')
+open(f, 'w').write(cc.convert(open(f).read()))
+print('轉換完成')
+" <輸出的 .zh-Hant.srt>
+```
+
+輸出為 `<原始檔名>.zh-Hant.srt`，放在目前目錄。
+
+> **注意**：translate_srt.py 會自動偵測並合併幻覺區段（同一詞重複 8 次以上）為 `（音樂）`，無需手動處理。
 
 ---
 
