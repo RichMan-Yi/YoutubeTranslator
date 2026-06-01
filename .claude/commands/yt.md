@@ -78,8 +78,8 @@ caffeinate -i mlx_whisper "vocals_only.wav" \
   --output-dir . \
   --language Korean \
   --condition-on-previous-text False \
-  --no-speech-threshold 0.6 \
-  --compression-ratio-threshold 2.4
+  --no-speech-threshold 0.3 \
+  --compression-ratio-threshold 1.8
 
 # 跳過人聲分離時：
 caffeinate -i mlx_whisper "audio_<id>.wav" \
@@ -88,8 +88,8 @@ caffeinate -i mlx_whisper "audio_<id>.wav" \
   --output-dir . \
   --language Korean \
   --condition-on-previous-text False \
-  --no-speech-threshold 0.6 \
-  --compression-ratio-threshold 2.4
+  --no-speech-threshold 0.3 \
+  --compression-ratio-threshold 1.8
 ```
 
 若語言非韓文，移除 `--language Korean`。
