@@ -24,18 +24,9 @@ ffmpeg -i "<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "audio_<id>.wav" -y
 
 ---
 
-## 步驟 3｜判斷是否使用人聲分離
+## 步驟 3｜人聲分離
 
-根據影片類型決定：
-
-- **需要 demucs**：演唱會、嘻哈現場、音樂活動、有大量背景音樂的 vlog
-- **跳過 demucs**：訪談、紀錄片、對話為主、錄音室品質的內容
-
-若無法判斷，詢問使用者。
-
----
-
-## 步驟 4A｜人聲分離（需要時執行）
+一律執行，無論影片類型。
 
 ```python
 python3 -c "
@@ -71,18 +62,7 @@ sf.write('vocals_only.wav', vocals_16k.numpy(), 16000)
 使用 `caffeinate` 防止 Mac 休眠：
 
 ```bash
-# 有做人聲分離時：
 caffeinate -i mlx_whisper "vocals_only.wav" \
-  --model mlx-community/whisper-large-v3-mlx \
-  --output-format srt \
-  --output-dir . \
-  --language Korean \
-  --condition-on-previous-text False \
-  --no-speech-threshold 0.3 \
-  --compression-ratio-threshold 1.8
-
-# 跳過人聲分離時：
-caffeinate -i mlx_whisper "audio_<id>.wav" \
   --model mlx-community/whisper-large-v3-mlx \
   --output-format srt \
   --output-dir . \
