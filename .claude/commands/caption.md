@@ -6,9 +6,14 @@
 
 ## 步驟 1｜下載影片
 
+使用 `--cookies-from-browser chrome` 帶入登入 cookie，才能取得需要登入才開放的高畫質（如 1080p/4K、會員限定）影片：
+
 ```bash
-yt-dlp -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "%(title)s.%(ext)s" "<URL>"
+yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "%(title)s.%(ext)s" "<URL>"
 ```
+
+- 下載前請完全關閉 Chrome，否則 cookie 資料庫可能被鎖定而讀取失敗
+- Bilibili 同樣適用此 cookie 參數
 
 記錄下載後的檔名（含副檔名）與影片 ID：
 - YouTube：URL 中 `v=` 後的部分（如 `dQw4w9WgXcQ`）
@@ -59,7 +64,9 @@ sf.write('vocals_only.wav', vocals_16k.numpy(), 16000)
 
 ## 步驟 5｜語音辨識
 
-使用 `caffeinate` 防止 Mac 休眠：
+使用 `caffeinate` 防止 Mac 休眠。
+`--initial-prompt` 由 `scripts/whisper_prompt.py` 從 `glossary.json` 自動組出
+（團名、成員名、`_whisper_only` 的韓文詞），讓 whisper 偏向正確拼出專有名詞：
 
 ```bash
 caffeinate -i mlx_whisper "vocals_only.wav" \
@@ -69,25 +76,63 @@ caffeinate -i mlx_whisper "vocals_only.wav" \
   --language Korean \
   --condition-on-previous-text False \
   --no-speech-threshold 0.3 \
-  --compression-ratio-threshold 1.8
+  --compression-ratio-threshold 1.8 \
+  --initial-prompt "$(python3 scripts/whisper_prompt.py)"
 ```
 
-若語言非韓文，移除 `--language Korean`。
+若語言非韓文，移除 `--language Korean`（initial-prompt 仍可保留，僅影響專有名詞拼法）。
 
 辨識完成後，讀取產出的 `.srt` 確認內容正常（有無大量重複幻覺）。
 
 ---
 
+## 步驟 5.5｜幻覺偵測與重聽
+
+偵測字幕中的幻覺區段（同詞重複、或無空格的連續重複如「어머어머어머…」），
+把該段音訊切出來單獨重跑 whisper，救回被幻覺吃掉的對話：
+
+```bash
+caffeinate -i python3 scripts/retranscribe_hallucinations.py "<產出的 .srt>" "vocals_only.wav"
+```
+
+- 無幻覺時腳本會直接結束，不產生新檔
+- 有幻覺時輸出 `<原檔名>.fixed.srt`，**後續步驟改用此檔**
+- 重跑後仍無有效內容的區段會標為 `（音樂）`
+- 語言非韓文時加 `--language <代碼>`（如 `--language ja`）
+
+---
+
+## 步驟 5.6｜原文潤稿（選用，預設略過）
+
+> **預設略過**：步驟 6.5 已改為「對照原文校對」，能涵蓋多數辨識／翻譯錯誤。
+> 本步驟在大量專有名詞、口語的影片上容易誤改（半語改敬語、混入漢字、改變原意），
+> 一般情況直接跳到步驟 6。僅在原文辨識品質特別差、需要先修原文時才執行。
+
+用本機 Ollama 檢查韓文原文是否通順，明顯辨識錯誤會自動修正
+（韓文使用 `exaone3.5:7.8b`，qwen 韓文能力不足會誤改正常口語）：
+
+```bash
+python3 scripts/polish_srt.py "<目前使用的 .srt>" --lang ko
+```
+
+- 輸出 `<原檔名>.polished.srt`，**若執行則後續步驟改用此檔**
+- 腳本會列出所有被修改的條目，檢視清單確認沒有改壞（口語、短句被誤改時，人工改回）
+
+---
+
 ## 步驟 6｜翻譯字幕
 
-使用本機 Ollama 翻譯（需先確認 Ollama 在背景執行）：
+使用本機 Ollama 翻譯（需先確認 Ollama 在背景執行）。
+翻譯腳本會自動套用：**句子級翻譯**（先把碎 cue 合併成完整句子再整句翻、譯後切回原時間碼）、
+**qwen2.5:14b** 模型、`glossary.json` 術語表（出現在該批的詞才注入）、滾動上下文：
 
 ```bash
 # 確認 Ollama 有在跑
 curl -s http://localhost:11434 | grep -q "running" && echo "OK" || echo "請先啟動 Ollama"
 
 # 執行翻譯（自動處理幻覺合併、支援中斷續傳）
-python3 scripts/translate_srt.py <vocals_<id>.srt 或 audio_<id>.srt>
+# 輸入用步驟 5.5 產出的 .fixed.srt（若有跑 5.6 則用 .polished.srt）
+python3 scripts/translate_srt.py "vocals_only.fixed.srt"
 ```
 
 翻譯完成後，執行簡繁轉換確保全為繁體：
@@ -97,7 +142,7 @@ python3 -c "
 import opencc, sys
 f = sys.argv[1]
 cc = opencc.OpenCC('s2tw')
-open(f, 'w').write(cc.convert(open(f).read()))
+content = open(f).read(); open(f, 'w').write(cc.convert(content))
 print('轉換完成')
 " <輸出的 .zh-Hant.srt>
 ```
@@ -105,6 +150,24 @@ print('轉換完成')
 輸出為 `<原始檔名>.zh-Hant.srt`，放在目前目錄。
 
 > **注意**：translate_srt.py 會自動偵測並合併幻覺區段（同一詞重複 8 次以上）為 `（音樂）`，無需手動處理。
+
+---
+
+## 步驟 6.5｜譯文潤稿
+
+用本機 Ollama **對照韓文原文**校對中文譯文，抓誤譯／漏譯（不只是潤飾通順）。
+`--source` 帶入翻譯時用的那個韓文 `.srt`（依時間碼配對）：
+
+```bash
+python3 scripts/polish_srt.py "<輸出的 .zh-Hant.srt>" --lang zh \
+  --source "<翻譯時輸入的韓文 .srt，如 vocals_only.fixed.srt>"
+```
+
+- 輸出 `<原檔名>.polished.srt`，將其改名為正式的 `<影片檔名>.zh-Hant.srt` 再進入整理步驟
+- 檢視腳本列出的修改清單，確認沒有改壞
+- 潤稿後再跑一次步驟 6 的 opencc 簡繁轉換（qwen 可能輸出簡體字）
+- 此步驟對照原文校對後，已能涵蓋多數辨識／翻譯錯誤，**步驟 5.6 原文潤稿可視情況略過**
+  （尤其遇到大量專有名詞、口語時，5.6 容易誤改，建議直接用本步驟）
 
 ---
 

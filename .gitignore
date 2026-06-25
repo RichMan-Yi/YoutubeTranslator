@@ -1,6 +1,10 @@
 # 所有產出（影片、音訊、字幕）
 output/
 
+# Python
+__pycache__/
+*.pyc
+
 # macOS
 .DS_Store
 
