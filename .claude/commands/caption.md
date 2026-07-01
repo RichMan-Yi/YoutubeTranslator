@@ -102,7 +102,39 @@ caffeinate -i python3 scripts/retranscribe_hallucinations.py "<產出的 .srt>" 
 
 ---
 
-## 步驟 5.6｜原文潤稿（選用，預設略過）
+## 步驟 5.6｜漏聽偵測與補聽
+
+whisper 在**配樂／intro montage 段**會把語音判為 no-speech 整段丟棄（時間碼直接跳過），
+步驟 5.5 的幻覺偵測抓不到這種「靜默漏聽」。用獨立的 silero-vad 找出
+「VAD 偵測到人聲、但字幕沒內容」的區段並補回：
+
+```bash
+# 先只偵測、列出漏洞清單（不動字幕）
+python3 scripts/recover_gaps.py "<目前使用的 .srt>" "vocals_only.wav" --detect-only
+
+# 確認後補洞（二選一）：
+# A. 有內嵌硬字幕的影片（最準）→ OCR 補，需帶 --video
+OCR_DARK_FRAC_MIN=0 caffeinate -i python3 scripts/recover_gaps.py \
+  "<目前使用的 .srt>" "vocals_only.wav" --video "<影片檔>" --mode ocr
+
+# B. 無硬字幕 → 切出該段音訊、關 no-speech 門檻重跑 whisper
+caffeinate -i python3 scripts/recover_gaps.py \
+  "<目前使用的 .srt>" "vocals_only.wav" --mode whisper
+```
+
+- 輸出 `<原檔名>.recovered.srt`（原字幕＋補回字幕，依時間碼合併），**後續步驟改用此檔**
+- 補洞用 OCR 時，白字無黑底框的影片需設 `OCR_DARK_FRAC_MIN=0`（停用黑底過濾；
+  其他版面差異見 `ocr_srt.py` 的 `OCR_*` 環境變數）
+- OCR 補回的抖動碎片，`recover_gaps.py` **已在內部只對補回段跑清理合併**，輸出可直接翻譯。
+  ⚠️ **不要**對整份 `.recovered.srt` 再跑 `clean_srt.py`——它的短句／雜訊過濾會誤刪
+  whisper 的短對白（實測會漏掉十幾句）。clean_srt 只能套在純 OCR 產出。
+- 想省時可只翻譯補回段再併回舊譯文（依時間碼），不必整片重譯（原譯文原封不動）
+- VAD 只標「確實有人聲卻沒字幕」的段落，會自動略過純音樂靜默，避免誤補
+- silero-vad 安裝：`python3 -m pip install silero-vad --break-system-packages`
+
+---
+
+## 步驟 5.7｜原文潤稿（選用，預設略過）
 
 > **預設略過**：步驟 6.5 已改為「對照原文校對」，能涵蓋多數辨識／翻譯錯誤。
 > 本步驟在大量專有名詞、口語的影片上容易誤改（半語改敬語、混入漢字、改變原意），
@@ -131,7 +163,7 @@ python3 scripts/polish_srt.py "<目前使用的 .srt>" --lang ko
 curl -s http://localhost:11434 | grep -q "running" && echo "OK" || echo "請先啟動 Ollama"
 
 # 執行翻譯（自動處理幻覺合併、支援中斷續傳）
-# 輸入用步驟 5.5 產出的 .fixed.srt（若有跑 5.6 則用 .polished.srt）
+# 輸入用步驟 5.6 產出的 .recovered.srt（若有跑 5.7 潤稿則用 .polished.srt）
 python3 scripts/translate_srt.py "vocals_only.fixed.srt"
 ```
 
@@ -166,8 +198,8 @@ python3 scripts/polish_srt.py "<輸出的 .zh-Hant.srt>" --lang zh \
 - 輸出 `<原檔名>.polished.srt`，將其改名為正式的 `<影片檔名>.zh-Hant.srt` 再進入整理步驟
 - 檢視腳本列出的修改清單，確認沒有改壞
 - 潤稿後再跑一次步驟 6 的 opencc 簡繁轉換（qwen 可能輸出簡體字）
-- 此步驟對照原文校對後，已能涵蓋多數辨識／翻譯錯誤，**步驟 5.6 原文潤稿可視情況略過**
-  （尤其遇到大量專有名詞、口語時，5.6 容易誤改，建議直接用本步驟）
+- 此步驟對照原文校對後，已能涵蓋多數辨識／翻譯錯誤，**步驟 5.7 原文潤稿可視情況略過**
+  （尤其遇到大量專有名詞、口語時，5.7 容易誤改，建議直接用本步驟）
 
 ---
 

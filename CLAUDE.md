@@ -1,6 +1,9 @@
 # CLAUDE.md
 
-執行流程請見 `.claude/commands/caption.md`（`/caption` skill）。
+執行流程：
+- `/caption` skill（`.claude/commands/caption.md`）：聽音訊（whisper）做字幕，無內嵌字幕時用。
+- `/hardsub` skill（`.claude/commands/hardsub.md`）：影片有**內嵌硬字幕**（燒進畫面）時，用 OCR 讀畫面字幕，來源比聽寫精準。
+
 以下是執行過程中需要注意的技術細節。
 
 ## 注意事項
@@ -32,6 +35,39 @@ ffmpeg 輸出的 `audio_<id>.wav` 是 16kHz，但 demucs（htdemucs）需要 44.
 偵測規則：同一詞重複 ≥8 次，或無空格的連續重複片段（如「어머어머어머…」）。
 - `scripts/retranscribe_hallucinations.py` 會把幻覺區段的音訊切出來重跑 whisper，救回被吃掉的對話
 - `scripts/translate_srt.py` 翻譯時會把殘留的幻覺合併為一條 `（音樂）`
+
+### 硬字幕 OCR（/hardsub）
+`scripts/ocr_srt.py` 用 macOS Vision 從畫面下方字幕帶 OCR 出韓文硬字幕。
+- **必須用 accurate level**（`VNRequestTextRecognitionLevelAccurate`）：fast level 只支援拉丁字母，
+  韓文會辨識成亂碼（如「나왔어」→「LF2k」）。
+- **辨識語言只設 `ko-KR`**：加入 `en` 會把畫面雜訊辨識成拉丁字母混入字幕。
+- **三重雜訊過濾**（背景遊戲機標籤、角落 logo、置中貼圖／promo 文字）：
+  ① 文字框水平置中（`CX_RANGE`）② 文字框背景為暗色（黑底框，`DARK_LUMA`/`DARK_FRAC_MIN`）
+  ③ 韓文字比例。其中**黑底框亮度過濾是關鍵**——置中貼圖位置也置中、信心值也可能不高，
+  唯一穩定的區分是「真字幕在半透明黑底上、雜訊在亮背景上」。
+- 去重比對只比韓文字、忽略標點空白，避免 OCR 標點抖動把同句切成多條。
+- 輸出 `.ocr.srt` 後接 `scripts/clean_srt.py` 合併近似重複，再人工校對錯字，最後接翻譯流程。
+- 版面不同（字幕非置中／非黑底／非韓文）時調 `ocr_srt.py` 頂部參數。
+- `ocr_srt.py` 參數皆可用 `OCR_*` 環境變數覆蓋（如 `OCR_DARK_FRAC_MIN=0` 停用黑底過濾、
+  `OCR_BAND_RATIO`、`OCR_CX_LO/HI`、`OCR_LANG`），`extract()` 也支援 `start`/`end` 時窗。
+
+### whisper 漏聽偵測與補聽
+whisper 在配樂／intro montage 段會把語音判為 no-speech **整段丟棄**（時間碼直接跳過），
+`retranscribe_hallucinations.py` 只抓幻覺重複、抓不到這種「靜默漏聽」。
+`scripts/recover_gaps.py` 用**獨立的 silero-vad** 找出「VAD 有人聲、但字幕沒內容」的區段再補：
+- 為何用 VAD：whisper 的 no_speech 門檻正是病根，用它自己判斷等於球員兼裁判；
+  獨立 VAD 才能客觀指出「哪裡確實有人聲卻被漏掉」，且會自動略過純音樂靜默、避免誤補。
+- 補洞兩種模式：`--mode ocr`（有硬字幕影片最準，讀畫面字幕不受背景音樂影響）、
+  `--mode whisper`（切出該段、`--no-speech-threshold 1.0` 關門檻強制辨識）。
+- **silero-vad 的 `read_audio` 走 torchcodec 會 dylib 載入失敗**（同 demucs 的坑）；
+  `recover_gaps.py` 改用 `soundfile` 讀 wav 再傳 tensor 給 `get_speech_timestamps` 規避。
+- **不要靠調 whisper 門檻解決漏聽**：降 `no-speech-threshold`／`logprob-threshold` 會把
+  真正的音樂誤當語音、狂產幻覺，淨損失。補聽（VAD＋重跑／OCR）才是正解。
+- 輸出 `.recovered.srt`（原字幕＋補回，合併重編號）。OCR 補回的抖動碎片，
+  `recover_gaps.py` **只對補回段內部跑 clean_srt 清理**、原 whisper 字幕不碰。
+- ⚠️ **clean_srt.py 只能套純 OCR 產出**：它的短句(min_duration)／雜訊(is_noise)過濾
+  若套到 whisper 全文會誤刪短對白（實測整份跑會漏掉十幾句真對白）。補洞後若要省時，
+  只翻譯補回段再依時間碼併回舊譯文即可，原譯文原封不動。
 
 ### 翻譯與潤稿工具
 使用 `scripts/translate_srt.py` + Ollama 本機翻譯。
