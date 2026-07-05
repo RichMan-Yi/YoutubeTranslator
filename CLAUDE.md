@@ -1,8 +1,18 @@
 # CLAUDE.md
 
-執行流程：
-- `/caption` skill（`.claude/commands/caption.md`）：聽音訊（whisper）做字幕，無內嵌字幕時用。
-- `/hardsub` skill（`.claude/commands/hardsub.md`）：影片有**內嵌硬字幕**（燒進畫面）時，用 OCR 讀畫面字幕，來源比聽寫精準。
+執行流程（**統一入口：/caption**，其步驟 1.5 用 `detect_hardsub.py` 偵測後路由）：
+
+```
+偵測硬字幕（每支影片都做）
+├─ 無硬字幕 → /caption（whisper only）
+└─ 有硬字幕（同時判定字幕語言）
+   ├─ 字幕語言 == 語音語言 → /hardsub：OCR 為主來源，whisper 全片當 ref＋補洞
+   └─ 字幕語言 != 語音語言
+      ├─ 覆蓋率低且無字幕區為音樂（演唱會）→ /livesub：按窗聽寫＋融合翻譯
+      └─ 無字幕區仍有大量對話 → /caption 全片 whisper＋翻譯時 --ref
+```
+
+原則：**whisper 無論哪條路都跑**；有硬字幕就雙來源整合（translate `--ref` 融合翻譯）。
 
 以下是執行過程中需要注意的技術細節。
 
@@ -20,8 +30,9 @@ ffmpeg 輸出的 `audio_<id>.wav` 是 16kHz，但 demucs（htdemucs）需要 44.
 `apply_model` 預設 `split=False`，會把整條音軌一次餵進模型；htdemucs 訓練 segment 僅約 8 秒，
 長片在 16GB 記憶體上會大量 swap 甚至 OOM。**必須帶 `split=True, overlap=0.25`**（demucs CLI 內部亦如此）。
 ⚠️ **split=True 只解決模型運算記憶體**——整條輸入／輸出張量（四軌 ≈85MB/分鐘）仍全駐 RAM，
-**超過約 40 分鐘的影片不可全片 demucs**（2 小時實測直接撐爆 16GB）。長片改用
-`transcribe_windows.py --demucs` 按窗分段，或自行分塊處理。
+**超過約 40 分鐘的影片不可全片 demucs**（2 小時實測直接撐爆 16GB）。長片改用：
+- 有硬字幕地圖 → `transcribe_windows.py --demucs`（按窗分段）
+- 需要全片 → `demucs_chunked.py`（10 分鐘一塊、邊界 crossfade、逐塊寫檔，記憶體有界）
 
 ### demucs 儲存音訊
 `torchaudio.save` 在新版本需要 TorchCodec，容易出現 dylib 載入失敗。
@@ -93,9 +104,11 @@ whisper 在配樂／intro montage 段會把語音判為 no-speech **整段丟棄
    ——**雙來源融合**：原文聽寫為語意基準，官方字幕按時間碼注入 prompt 解歧義／校人名
 4. 潤稿：`polish_srt.py --lang zh --source <windows.srt>`（對照**聽寫原文**）。
    ⚠️ 不要拿另一來源（英文字幕）當 polish source——cue 級重疊配對會把同一句英文
-   塞進多條相鄰 cue，造成大量重複（實測 305/434 條被改壞）；跨來源矛盾交給人工抽查
-5. 人工抽查：把譯文與另一來源字幕按時間碼配對逐條掃描，修人名聽錯（Neverland／成員名）、
-   刪歌曲段殘留（歌詞碎片、「謝謝觀看」幻覺、LED 亂譯）、VCR 段可用官方字幕時間軸補譯
+   塞進多條相鄰 cue，造成大量重複（實測 305/434 條被改壞）
+5. 跨來源矛盾修正（主力：**Claude 全檔掃描**）：把「譯文↔另一來源字幕」按時間重疊
+   配對輸出清單、Claude 逐條掃（434 對可一次讀完、錯誤全中）——人名聽錯
+   （Neverland／成員名）、「謝謝觀看」幻覺、歌詞殘留刪除、VCR 段用官方字幕時間軸補譯。
+   `crosscheck_srt.py` 產報告僅當超長片預篩（qwen 比對 precision/recall 僅約 50%）
 
 ### 長任務防護（OCR／逐窗聽寫等小時級任務）
 - **PyObjC 迴圈必包 `objc.autorelease_pool()`**：Vision 每次呼叫的 ObjC 物件否則永不釋放，

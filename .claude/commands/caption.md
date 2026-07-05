@@ -21,6 +21,25 @@ yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/b
 
 ---
 
+## 步驟 1.5｜偵測硬字幕（路由決策）
+
+**每支影片都先跑**，決定走哪條流程（約 1～2 分鐘）：
+
+```bash
+python3 scripts/detect_hardsub.py "<影片檔>"
+```
+
+依判定路由（原則：**whisper 無論哪條路都會跑**，有硬字幕就雙來源整合）：
+
+| 判定 | 路由 |
+|---|---|
+| 無硬字幕 | 繼續本流程（whisper only） |
+| 有硬字幕，字幕語言＝語音語言 | 改走 **/hardsub**（OCR 為主來源、whisper 全片當 ref＋補洞） |
+| 有硬字幕，字幕語言≠語音語言，覆蓋率低且無字幕區為音樂（演唱會） | 改走 **/livesub** |
+| 有硬字幕，字幕語言≠語音語言，無字幕區仍有大量對話 | 繼續本流程，但翻譯時加 `--ref <OCR字幕.srt>` 融合 |
+
+---
+
 ## 步驟 2｜提取音訊
 
 ```bash
@@ -32,9 +51,14 @@ ffmpeg -i "<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "audio_<id>.wav" -y
 ## 步驟 3｜人聲分離
 
 一律執行，無論影片類型。
-⚠️ **長片（>40 分鐘）不可用此全片作法**——split=True 仍會把整條輸入/輸出張量駐留 RAM，
-2 小時實測撐爆 16GB。長片有硬字幕時改走 CLAUDE.md 的「演唱會／長片硬字幕流程」
-（`transcribe_windows.py --demucs` 按窗分段）。
+⚠️ **長片（>40 分鐘）不可用下方的全片作法**——split=True 仍會把整條輸入/輸出張量駐留 RAM，
+2 小時實測撐爆 16GB。長片改用分塊工具（記憶體有界、逐塊寫檔）：
+
+```bash
+caffeinate -i python3 scripts/demucs_chunked.py "audio_<id>.wav" -o vocals_only.wav
+```
+
+短片（≤40 分鐘）用以下內嵌作法：
 
 ```python
 python3 -c "
