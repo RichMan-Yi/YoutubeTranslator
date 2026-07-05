@@ -21,41 +21,22 @@ OCR 補回的是原文（韓文），仍需翻譯。
 import argparse
 import os
 import re
-import subprocess
 import sys
 import tempfile
-from pathlib import Path
 
 import soundfile as sf
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from srt_utils import parse_srt, sec_to_ts as ts
+
 
 # ---------- SRT ----------
-def parse_srt(path):
-    blocks = re.split(r"\n\n+", Path(path).read_text(encoding="utf-8").strip())
-    cues = []
-    for b in blocks:
-        lines = b.strip().splitlines()
-        if len(lines) < 3:
-            continue
-        m = re.search(r"(\d+):(\d+):(\d+),(\d+)\s*-->\s*(\d+):(\d+):(\d+),(\d+)", lines[1])
-        if not m:
-            continue
-        g = list(map(int, m.groups()))
-        st = g[0]*3600+g[1]*60+g[2]+g[3]/1000
-        en = g[4]*3600+g[5]*60+g[6]+g[7]/1000
-        cues.append({"start": st, "end": en, "text": "\n".join(lines[2:]).strip()})
-    return cues
-
-
-def ts(s):
-    h=int(s//3600); m=int(s%3600//60); sec=int(s%60); ms=int(round((s-int(s))*1000))
-    return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
-
-
 def write_srt(cues, path):
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         for i, c in enumerate(sorted(cues, key=lambda x: x["start"]), 1):
             f.write(f"{i}\n{ts(c['start'])} --> {ts(c['end'])}\n{c['text']}\n\n")
+    os.replace(tmp, path)  # 原子替換：當 checkpoint 用時，寫到一半被殺不留壞檔
 
 
 # ---------- 區間運算 ----------
@@ -133,14 +114,16 @@ def recover_ocr(video, gaps, pad=1.0):
     return new
 
 
-def recover_whisper(wav_path, gaps, pad=1.0, lang="Korean"):
+def recover_whisper(wav_path, gaps, pad=1.0, lang="ko"):
+    # in-process 呼叫：mlx_whisper 的 ModelHolder 會快取模型，
+    # 多個洞只載一次 large-v3（CLI 子行程每個洞都要冷啟動重載）
+    import mlx_whisper
+    sys.path.insert(0, os.path.dirname(__file__))
+    from retranscribe_hallucinations import is_hallucination
+    from whisper_prompt import build_prompt
+
+    prompt = build_prompt()
     data, sr = sf.read(wav_path)
-    try:
-        prompt = subprocess.check_output(
-            ["python3", os.path.join(os.path.dirname(__file__), "whisper_prompt.py")],
-            text=True).strip()
-    except Exception:
-        prompt = ""
     new = []
     for i, (s, e) in enumerate(gaps, 1):
         a, b = max(0, s-pad), e+pad
@@ -148,21 +131,21 @@ def recover_whisper(wav_path, gaps, pad=1.0, lang="Korean"):
         with tempfile.TemporaryDirectory() as td:
             clip = os.path.join(td, "clip.wav")
             sf.write(clip, data[int(a*sr):int(b*sr)], sr)
-            cmd = ["mlx_whisper", clip,
-                   "--model", "mlx-community/whisper-large-v3-mlx",
-                   "--output-format", "srt", "--output-dir", td,
-                   "--condition-on-previous-text", "False",
-                   "--no-speech-threshold", "1.0",           # 關閉 no-speech 門檻：強制辨識
-                   "--compression-ratio-threshold", "1.8"]
-            if lang:
-                cmd += ["--language", lang]
-            if prompt:
-                cmd += ["--initial-prompt", prompt]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            srt = os.path.join(td, "clip.srt")
-            if os.path.exists(srt):
-                for c in parse_srt(srt):
-                    new.append({"start": c["start"]+a, "end": c["end"]+a, "text": c["text"]})
+            result = mlx_whisper.transcribe(
+                clip,
+                path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
+                language=lang or None,
+                condition_on_previous_text=False,
+                no_speech_threshold=1.0,          # 關閉 no-speech 門檻：強制辨識
+                compression_ratio_threshold=1.8,
+                initial_prompt=prompt or None,
+            )
+        for seg in result["segments"]:
+            text = seg["text"].strip()
+            # 強制辨識最容易產幻覺，補回前先過幻覺檢查
+            if not text or is_hallucination(text):
+                continue
+            new.append({"start": seg["start"]+a, "end": seg["end"]+a, "text": text})
     return new
 
 
@@ -201,7 +184,7 @@ def main():
     ap.add_argument("--video", help="OCR 模式用的影片檔")
     ap.add_argument("--mode", choices=["auto", "ocr", "whisper"], default="auto")
     ap.add_argument("--min-gap", type=float, default=2.0, help="漏洞最短秒數（預設 2.0）")
-    ap.add_argument("--lang", default="Korean", help="whisper 補洞語言")
+    ap.add_argument("--lang", default="ko", help="whisper 補洞語言代碼（如 ko、ja）")
     ap.add_argument("--detect-only", action="store_true", help="只列漏洞、不補")
     ap.add_argument("-o", "--output")
     args = ap.parse_args()

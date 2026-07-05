@@ -16,6 +16,13 @@ ffmpeg 輸出的 `audio_<id>.wav` 是 16kHz，但 demucs（htdemucs）需要 44.
 **必須在呼叫 `apply_model` 前先升頻，輸出後再降回 16kHz。**
 漏掉此步驟會導致音訊時長壓縮至原始的 1/3（16000/44100），whisper 產出的時間碼全部錯誤。
 
+### demucs 分段處理
+`apply_model` 預設 `split=False`，會把整條音軌一次餵進模型；htdemucs 訓練 segment 僅約 8 秒，
+長片在 16GB 記憶體上會大量 swap 甚至 OOM。**必須帶 `split=True, overlap=0.25`**（demucs CLI 內部亦如此）。
+⚠️ **split=True 只解決模型運算記憶體**——整條輸入／輸出張量（四軌 ≈85MB/分鐘）仍全駐 RAM，
+**超過約 40 分鐘的影片不可全片 demucs**（2 小時實測直接撐爆 16GB）。長片改用
+`transcribe_windows.py --demucs` 按窗分段，或自行分塊處理。
+
 ### demucs 儲存音訊
 `torchaudio.save` 在新版本需要 TorchCodec，容易出現 dylib 載入失敗。
 改用 `soundfile.write` 儲存，可完全避開此問題。
@@ -68,6 +75,32 @@ whisper 在配樂／intro montage 段會把語音判為 no-speech **整段丟棄
 - ⚠️ **clean_srt.py 只能套純 OCR 產出**：它的短句(min_duration)／雜訊(is_noise)過濾
   若套到 whisper 全文會誤刪短對白（實測整份跑會漏掉十幾句真對白）。補洞後若要省時，
   只翻譯補回段再依時間碼併回舊譯文即可，原譯文原封不動。
+
+### 多語言支援（2026-07 起）
+腳本預設韓文，可切換：
+- `ocr_srt.py`：`OCR_LANG=en-US`／`ja-JP`（script 類型自動推斷，`OCR_SCRIPT` 可強制 hangul|latin|kana）
+- `clean_srt.py`：`CLEAN_SCRIPT=latin`（英文硬字幕；此模式不刪英文與數字，並濾全大寫 LED 雜訊）
+- `translate_srt.py`：`--source-lang ko|ja|en`（斷句規則與 prompt 隨語言切換）
+- whisper 系列（retranscribe／recover_gaps／transcribe_windows）：`--language`／`--lang` 帶語言碼
+
+### 演唱會／長片硬字幕流程（實戰驗證：2h11m 日文演唱會＋英文硬字幕）
+歌曲不翻、只翻 ment。**不要全片 whisper**（音樂段大量幻覺、浪費運算）：
+1. 全片 OCR 硬字幕（如英文：`OCR_LANG=en-US OCR_DARK_FRAC_MIN=0`）→ `clean_srt`（`CLEAN_SCRIPT=latin`）
+   ——字幕出現處＝ment 時間地圖（2h 演唱會實測只有 33 分鐘，省 75% 聽寫）
+2. `transcribe_windows.py <clean.srt> <audio.wav> --language ja --demucs`
+   ——只聽字幕窗口、按窗 demucs（記憶體有界）、逐窗 checkpoint、`--resume` 可續跑
+3. `translate_srt.py <windows.srt> --source-lang ja --ref <clean.srt>`
+   ——**雙來源融合**：原文聽寫為語意基準，官方字幕按時間碼注入 prompt 解歧義／校人名
+4. 潤稿：`polish_srt.py --lang zh --source <windows.srt>`（對照**聽寫原文**）。
+   ⚠️ 不要拿另一來源（英文字幕）當 polish source——cue 級重疊配對會把同一句英文
+   塞進多條相鄰 cue，造成大量重複（實測 305/434 條被改壞）；跨來源矛盾交給人工抽查
+5. 人工抽查：把譯文與另一來源字幕按時間碼配對逐條掃描，修人名聽錯（Neverland／成員名）、
+   刪歌曲段殘留（歌詞碎片、「謝謝觀看」幻覺、LED 亂譯）、VCR 段可用官方字幕時間軸補譯
+
+### 長任務防護（OCR／逐窗聽寫等小時級任務）
+- **PyObjC 迴圈必包 `objc.autorelease_pool()`**：Vision 每次呼叫的 ObjC 物件否則永不釋放，
+  數小時累積漲爆記憶體被 jetsam 收割（2h OCR 兩度死在 93～98% 的教訓）
+- 邊跑邊寫 checkpoint（原子替換），`--resume` 續跑；別把結果留在記憶體等跑完才寫檔
 
 ### 翻譯與潤稿工具
 使用 `scripts/translate_srt.py` + Ollama 本機翻譯。

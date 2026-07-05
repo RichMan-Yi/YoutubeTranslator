@@ -21,7 +21,8 @@ from pathlib import Path
 from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).parent))
-from whisper_prompt import build_prompt  # 與步驟 5 共用 glossary 的專有名詞提示
+from whisper_prompt import build_prompt  # 與語音辨識步驟共用 glossary 的專有名詞提示
+from srt_utils import parse_srt, ts_to_sec as t2s, sec_to_ts as s2t
 
 HAL_THRESH = 8    # 重複次數門檻
 PAD = 1.0         # 切音訊時前後各留的秒數
@@ -38,37 +39,12 @@ def is_hallucination(text: str) -> bool:
     return bool(re.search(r"(.{1,6}?)\1{%d,}" % (HAL_THRESH - 1), compact))
 
 
-def parse_srt(path: str) -> list[dict]:
-    content = Path(path).read_text(encoding="utf-8")
-    blocks = re.split(r"\n{2,}", content.strip())
-    entries = []
-    for block in blocks:
-        lines = block.strip().split("\n")
-        if len(lines) < 3:
-            continue
-        text = "\n".join(lines[2:]).strip()
-        if not text:
-            continue
-        entries.append({"time": lines[1].strip(), "text": text})
-    return entries
-
-
-def t2s(t: str) -> float:
-    h, m, s = t.replace(",", ".").split(":")
-    return int(h) * 3600 + int(m) * 60 + float(s)
-
-
-def s2t(sec: float) -> str:
-    if sec < 0:
-        sec = 0
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{int(round((s % 1) * 1000)):03d}"
-
-
 def retranscribe(audio: str, start: float, end: float, language: str,
-                 initial_prompt: str = "") -> list[dict]:
-    """切出 [start, end] 音訊重跑 whisper，回傳平移回原時間軸的 segments"""
+                 initial_prompt: str = "",
+                 clamp: tuple[float, float] | None = None) -> list[dict]:
+    """切出 [start, end] 音訊重跑 whisper，回傳平移回原時間軸的 segments。
+    clamp=(lo, hi)：時間碼裁到此區間內（丟棄幾乎整段落在 pad 區、
+    重複聽到鄰居 cue 內容的 segment）。"""
     import mlx_whisper
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -91,15 +67,17 @@ def retranscribe(audio: str, start: float, end: float, language: str,
     finally:
         Path(clip).unlink(missing_ok=True)
 
+    lo, hi = clamp if clamp else (start, end)
     segments = []
     for seg in result["segments"]:
         text = seg["text"].strip()
         if not text or is_hallucination(text):
             continue
-        segments.append({
-            "time": f"{s2t(seg['start'] + start)} --> {s2t(seg['end'] + start)}",
-            "text": text,
-        })
+        s = max(seg["start"] + start, lo)
+        e = min(seg["end"] + start, hi)
+        if e - s < 0.2:  # 幾乎整段落在 pad 區 → 是鄰居 cue 已有的內容
+            continue
+        segments.append({"time": f"{s2t(s)} --> {s2t(e)}", "text": text})
     return segments
 
 
@@ -136,21 +114,25 @@ def main():
         j = i
         while j < len(entries) and flags[j]:
             j += 1
-        seg_start = t2s(entries[i]["time"].split("-->")[0].strip()) - PAD
-        seg_end = t2s(entries[j - 1]["time"].split("-->")[1].strip()) + PAD
+        hal_start = t2s(entries[i]["time"].split("-->")[0].strip())
+        hal_end = t2s(entries[j - 1]["time"].split("-->")[1].strip())
+        seg_start = max(0.0, hal_start - PAD)
+        seg_end = hal_end + PAD
         print(f"🔁 重聽 {s2t(seg_start)} → {s2t(seg_end)}（{j - i} 條幻覺）…")
-        new_segs = retranscribe(audio_path, seg_start, seg_end, language, initial_prompt)
+        new_segs = retranscribe(audio_path, seg_start, seg_end, language, initial_prompt,
+                                clamp=(hal_start, hal_end))
         if new_segs:
             print(f"   ↳ 救回 {len(new_segs)} 條")
             output.extend(new_segs)
         else:
             print("   ↳ 仍無有效內容，標為（音樂）")
             output.append({
-                "time": f"{s2t(seg_start + PAD)} --> {s2t(seg_end - PAD)}",
+                "time": f"{s2t(hal_start)} --> {s2t(hal_end)}",
                 "text": "（音樂）",
             })
         i = j
 
+    output.sort(key=lambda e: t2s(e["time"].split("-->")[0].strip()))
     out_path = re.sub(r"\.srt$", "", srt_path) + ".fixed.srt"
     with open(out_path, "w", encoding="utf-8") as f:
         for idx, e in enumerate(output, 1):

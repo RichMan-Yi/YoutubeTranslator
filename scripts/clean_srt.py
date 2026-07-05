@@ -1,52 +1,35 @@
 #!/usr/bin/env python3
 """Post-process OCR SRT: merge duplicates, filter noise, produce clean SRT."""
 
+import os
 import re
 import sys
-from pathlib import Path
+
+from srt_utils import parse_srt as _parse_srt, sec_to_ts as sec_to_srt, ts_to_sec as srt_to_sec
+
+# 目標文字系統：雜訊判定、比例計算都以此為準。
+# 預設 hangul（韓文硬字幕）；英文硬字幕用 CLEAN_SCRIPT=latin，日文用 kana。
+_SCRIPT_CHARS = {
+    "hangul": r"가-힣",
+    "latin": r"A-Za-z0-9",
+    "kana": r"぀-ヿ一-鿿",   # 假名＋漢字
+}
+SCRIPT = os.environ.get("CLEAN_SCRIPT", "hangul")
+_SCRIPT_RE = re.compile(f"[{_SCRIPT_CHARS[SCRIPT]}]")
 
 
 def parse_srt(path):
-    text = Path(path).read_text(encoding="utf-8")
-    blocks = re.split(r"\n\n+", text.strip())
-    entries = []
-    for block in blocks:
-        lines = block.strip().splitlines()
-        if len(lines) < 3:
-            continue
-        try:
-            idx = int(lines[0].strip())
-        except ValueError:
-            continue
-        times = lines[1].strip()
-        m = re.match(r"(\d+:\d+:\d+,\d+)\s*-->\s*(\d+:\d+:\d+,\d+)", times)
-        if not m:
-            continue
-        start = srt_to_sec(m.group(1))
-        end = srt_to_sec(m.group(2))
-        content = " ".join(lines[2:]).strip()
-        entries.append({"start": start, "end": end, "text": content})
+    entries = _parse_srt(path)
+    for e in entries:
+        e["text"] = " ".join(e["text"].split())  # OCR 產出偶有多行，攤平成單行
     return entries
 
 
-def srt_to_sec(s):
-    h, m, rest = s.split(":")
-    sec, ms = rest.split(",")
-    return int(h) * 3600 + int(m) * 60 + int(sec) + int(ms) / 1000
-
-
-def sec_to_srt(s):
-    h = int(s // 3600)
-    m = int((s % 3600) // 60)
-    sec = int(s % 60)
-    ms = int(round((s % 1) * 1000))
-    return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
-
-
 def korean_ratio(text):
-    korean = len(re.findall(r"[가-힣]", text))
+    """目標文字比例（沿用舊名以保持相容；實際依 CLEAN_SCRIPT 計算）。"""
+    hits = len(_SCRIPT_RE.findall(text))
     total = len(re.sub(r"\s", "", text))
-    return korean / max(total, 1)
+    return hits / max(total, 1)
 
 
 def text_similarity(a, b):
@@ -80,12 +63,18 @@ def extract_clean_text(raw_text):
         r"닫기",
         r"선택\s*완료",
         r"브이디컴\S*",
-        r"[0-9,]+원?",          # prices / numbers
-        r"[a-zA-Z]{3,}",        # long English words (OCR noise)
         r"[《》【】\[\]{}]+",    # bracket noise
         r"[·•▲▶\-]+",          # bullet/arrow noise
         r"담기",
     ]
+    # 數字／長英文只在「整條目標文字比例低（疑似 UI 雜訊）」時才移除，
+    # 否則會刪掉真對白裡的數字（「3개월」→「개월」）與英文詞。
+    # latin 模式下英文與數字本身就是字幕內容，一律不套。
+    if SCRIPT != "latin" and korean_ratio(text) < 0.5:
+        ui_patterns += [
+            r"[0-9,]+원?",      # prices / numbers
+            r"[a-zA-Z]{3,}",    # long English words (OCR noise)
+        ]
     for pat in ui_patterns:
         text = re.sub(pat, " ", text)
 
@@ -100,11 +89,15 @@ def extract_clean_text(raw_text):
 
 
 def is_noise(text):
-    """True if this entry is noise (no meaningful Korean content)."""
+    """True if this entry is noise (no meaningful target-script content)."""
     if not text:
         return True
-    korean = len(re.findall(r"[가-힣]", text))
-    if korean < 2:
+    hits = len(_SCRIPT_RE.findall(text))
+    if hits < 2:
+        return True
+    # latin 模式：真字幕是正常英文句（含小寫）；舞台 LED／畫面視覺文字
+    # 幾乎都是全大寫或大寫+數字亂碼（AU3OCA、IRDCORE），全無小寫即視為雜訊
+    if SCRIPT == "latin" and not re.search(r"[a-z]", text):
         return True
     return False
 
@@ -139,10 +132,10 @@ def merge_entries(entries, gap_threshold=1.2, sim_threshold=0.55):
     for group in groups:
         start = group[0]["start"]
         end = group[-1]["end"]
-        # Pick text with highest Korean ratio from the group
+        # Pick text with highest target-script ratio from the group
         best = max(group, key=lambda e: (
             korean_ratio(e["text"]),
-            len(re.findall(r"[가-힣]", e["text"]))
+            len(_SCRIPT_RE.findall(e["text"]))
         ))
         text = best["text"]
         merged.append({"start": start, "end": end, "text": text})

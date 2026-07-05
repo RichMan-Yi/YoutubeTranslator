@@ -32,6 +32,9 @@ ffmpeg -i "<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "audio_<id>.wav" -y
 ## 步驟 3｜人聲分離
 
 一律執行，無論影片類型。
+⚠️ **長片（>40 分鐘）不可用此全片作法**——split=True 仍會把整條輸入/輸出張量駐留 RAM，
+2 小時實測撐爆 16GB。長片有硬字幕時改走 CLAUDE.md 的「演唱會／長片硬字幕流程」
+（`transcribe_windows.py --demucs` 按窗分段）。
 
 ```python
 python3 -c "
@@ -50,7 +53,9 @@ wav = wav.unsqueeze(0)
 if sr != model.samplerate:
     wav = TF.resample(wav.squeeze(0), sr, model.samplerate).unsqueeze(0)
 with torch.no_grad():
-    sources = apply_model(model, wav)
+    # split=True：分段處理。預設 False 會把整條音軌一次進模型，
+    # 長片在 16GB 記憶體上會大量 swap 甚至 OOM（htdemucs 訓練 segment 僅約 8 秒）
+    sources = apply_model(model, wav, split=True, overlap=0.25)
 vocals_idx = model.sources.index('vocals')
 vocals = sources[0, vocals_idx].mean(0)
 vocals_16k = TF.resample(vocals, model.samplerate, 16000)
@@ -62,7 +67,7 @@ sf.write('vocals_only.wav', vocals_16k.numpy(), 16000)
 
 ---
 
-## 步驟 5｜語音辨識
+## 步驟 4｜語音辨識
 
 使用 `caffeinate` 防止 Mac 休眠。
 `--initial-prompt` 由 `scripts/whisper_prompt.py` 從 `glossary.json` 自動組出
@@ -86,7 +91,7 @@ caffeinate -i mlx_whisper "vocals_only.wav" \
 
 ---
 
-## 步驟 5.5｜幻覺偵測與重聽
+## 步驟 4.5｜幻覺偵測與重聽
 
 偵測字幕中的幻覺區段（同詞重複、或無空格的連續重複如「어머어머어머…」），
 把該段音訊切出來單獨重跑 whisper，救回被幻覺吃掉的對話：
@@ -102,10 +107,10 @@ caffeinate -i python3 scripts/retranscribe_hallucinations.py "<產出的 .srt>" 
 
 ---
 
-## 步驟 5.6｜漏聽偵測與補聽
+## 步驟 4.6｜漏聽偵測與補聽
 
 whisper 在**配樂／intro montage 段**會把語音判為 no-speech 整段丟棄（時間碼直接跳過），
-步驟 5.5 的幻覺偵測抓不到這種「靜默漏聽」。用獨立的 silero-vad 找出
+步驟 4.5 的幻覺偵測抓不到這種「靜默漏聽」。用獨立的 silero-vad 找出
 「VAD 偵測到人聲、但字幕沒內容」的區段並補回：
 
 ```bash
@@ -134,11 +139,11 @@ caffeinate -i python3 scripts/recover_gaps.py \
 
 ---
 
-## 步驟 5.7｜原文潤稿（選用，預設略過）
+## 步驟 4.7｜原文潤稿（選用，預設略過）
 
-> **預設略過**：步驟 6.5 已改為「對照原文校對」，能涵蓋多數辨識／翻譯錯誤。
+> **預設略過**：步驟 5.5 已改為「對照原文校對」，能涵蓋多數辨識／翻譯錯誤。
 > 本步驟在大量專有名詞、口語的影片上容易誤改（半語改敬語、混入漢字、改變原意），
-> 一般情況直接跳到步驟 6。僅在原文辨識品質特別差、需要先修原文時才執行。
+> 一般情況直接跳到步驟 5。僅在原文辨識品質特別差、需要先修原文時才執行。
 
 用本機 Ollama 檢查韓文原文是否通順，明顯辨識錯誤會自動修正
 （韓文使用 `exaone3.5:7.8b`，qwen 韓文能力不足會誤改正常口語）：
@@ -152,7 +157,7 @@ python3 scripts/polish_srt.py "<目前使用的 .srt>" --lang ko
 
 ---
 
-## 步驟 6｜翻譯字幕
+## 步驟 5｜翻譯字幕
 
 使用本機 Ollama 翻譯（需先確認 Ollama 在背景執行）。
 翻譯腳本會自動套用：**句子級翻譯**（先把碎 cue 合併成完整句子再整句翻、譯後切回原時間碼）、
@@ -163,7 +168,7 @@ python3 scripts/polish_srt.py "<目前使用的 .srt>" --lang ko
 curl -s http://localhost:11434 | grep -q "running" && echo "OK" || echo "請先啟動 Ollama"
 
 # 執行翻譯（自動處理幻覺合併、支援中斷續傳）
-# 輸入用步驟 5.6 產出的 .recovered.srt（若有跑 5.7 潤稿則用 .polished.srt）
+# 輸入用步驟 4.6 產出的 .recovered.srt（若有跑 4.7 潤稿則用 .polished.srt）
 python3 scripts/translate_srt.py "vocals_only.fixed.srt"
 ```
 
@@ -185,7 +190,7 @@ print('轉換完成')
 
 ---
 
-## 步驟 6.5｜譯文潤稿
+## 步驟 5.5｜譯文潤稿
 
 用本機 Ollama **對照韓文原文**校對中文譯文，抓誤譯／漏譯（不只是潤飾通順）。
 `--source` 帶入翻譯時用的那個韓文 `.srt`（依時間碼配對）：
@@ -197,13 +202,13 @@ python3 scripts/polish_srt.py "<輸出的 .zh-Hant.srt>" --lang zh \
 
 - 輸出 `<原檔名>.polished.srt`，將其改名為正式的 `<影片檔名>.zh-Hant.srt` 再進入整理步驟
 - 檢視腳本列出的修改清單，確認沒有改壞
-- 潤稿後再跑一次步驟 6 的 opencc 簡繁轉換（qwen 可能輸出簡體字）
-- 此步驟對照原文校對後，已能涵蓋多數辨識／翻譯錯誤，**步驟 5.7 原文潤稿可視情況略過**
-  （尤其遇到大量專有名詞、口語時，5.7 容易誤改，建議直接用本步驟）
+- 潤稿後再跑一次步驟 5 的 opencc 簡繁轉換（qwen 可能輸出簡體字）
+- 此步驟對照原文校對後，已能涵蓋多數辨識／翻譯錯誤，**步驟 4.7 原文潤稿可視情況略過**
+  （尤其遇到大量專有名詞、口語時，4.7 容易誤改，建議直接用本步驟）
 
 ---
 
-## 步驟 7｜整理檔案
+## 步驟 6｜整理檔案
 
 今天的日期作為資料夾名稱（格式 `YYYYMMDD`，使用**處理日期**，不用上傳日期）：
 

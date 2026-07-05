@@ -20,6 +20,8 @@ import json
 import requests
 from pathlib import Path
 
+from srt_utils import parse_srt
+
 OLLAMA_URL = "http://localhost:11434/api/generate"
 # 韓文潤稿需要韓文能力好的模型；qwen2.5 會把正常韓文口語誤判為錯誤
 MODELS     = {"ko": "exaone3.5:7.8b", "zh": "qwen2.5:14b"}
@@ -47,9 +49,9 @@ PROMPTS = {
         "- 口語、短句都算通順；英文詞語、人名保留原樣\n"
         "- 不要加說明，格式嚴格為 [序號] OK 或 [序號] 修正後中文\n\n"
     ),
-    # 對照韓文原文校對中文譯文：抓誤譯、漏譯，而不只是潤飾
+    # 對照原文校對中文譯文：抓誤譯、漏譯，而不只是潤飾（原文語言不限韓文）
     "zh_source": (
-        "以下是影片字幕的「韓文原文」與「中文機器翻譯」配對。\n"
+        "以下是影片字幕的「原文」與「中文機器翻譯」配對。\n"
         "請逐條校對中文是否正確傳達原文意思：\n"
         "- 翻譯正確且通順：只輸出 OK\n"
         "- 有誤譯、漏譯、語意偏差或翻譯腔才修正，輸出正確且自然的繁體中文口語\n"
@@ -62,28 +64,13 @@ PROMPTS = {
 SKIP_PATTERN = re.compile(r"^（.*）$")  # （音樂）等標記不送檢
 
 
-def parse_srt(path: str) -> list[dict]:
-    content = Path(path).read_text(encoding="utf-8")
-    blocks = re.split(r"\n{2,}", content.strip())
-    entries = []
-    for block in blocks:
-        lines = block.strip().split("\n")
-        if len(lines) < 3:
-            continue
-        text = "\n".join(lines[2:]).strip()
-        if not text:
-            continue
-        entries.append({"index": lines[0].strip(), "time": lines[1].strip(), "text": text})
-    return entries
-
-
 def ollama_polish(texts: list[str], lang: str,
                   sources: list[str | None] | None = None) -> list[str]:
     use_source = lang == "zh" and sources is not None
     if use_source:
         prompt = PROMPTS["zh_source"]
         numbered = "\n".join(
-            f"[{i+1}] 韓：{s or '（無原文）'} ／ 中：{t}"
+            f"[{i+1}] 原：{s or '（無原文）'} ／ 中：{t}"
             for i, (t, s) in enumerate(zip(texts, sources))
         )
     else:
@@ -111,7 +98,9 @@ def ollama_polish(texts: list[str], lang: str,
                     fixed = fixed.split("→")[-1].strip()
                 if "->" in fixed:
                     fixed = fixed.split("->")[-1].strip()
-                fixed = re.sub(r"^[^:：]{1,12}[:：]\s*", "", fixed)  # 剝掉「修正後中文:」「中:」之類的開頭標籤
+                # 只剝已知的模型輸出標籤（「修正後中文:」「中:」…），避免誤傷「說話人：」開頭的正常譯文
+                fixed = re.sub(r"^(?:修正(?:後|后)?(?:中文|句子|版本)?|中文?|韓文?|譯文|译文|翻譯|翻译|中譯|中译)\s*[:：]\s*",
+                               "", fixed)
                 fixed = re.sub(r"^(\[\d+\]\s*)+", "", fixed)  # 剝掉殘留的序號標記（須在標籤之後）
                 fixed = re.sub(r"\s*OK\s*$", "", fixed).strip()  # 剝掉句尾殘留的 OK 標記
                 fixed = re.sub(r"\s*[(（][^()（）]*[)）]\s*$", "", fixed)  # 剝掉句尾括號註解
@@ -170,7 +159,8 @@ def main():
     entries = parse_srt(input_path)
     print(f"📂 {input_path}：{len(entries)} 條（模式：{lang}）")
 
-    # 載入韓文原文，以「起始時間碼」配對到各中文條目（幻覺已合併故無法按位置對齊）
+    # 載入對照原文。先以「起始時間碼」精確配對（同一流程產出的檔案時間碼相同）；
+    # 沒對上的改用「時間重疊」配對（如對照另一來源的字幕：OCR 硬字幕 vs whisper 時間軸不同步）
     if source_path:
         src_entries = parse_srt(source_path)
         src_map = {e["time"].split("-->")[0].strip(): e["text"] for e in src_entries}
@@ -178,6 +168,13 @@ def main():
         for e in entries:
             start = e["time"].split("-->")[0].strip()
             e["source"] = src_map.get(start)
+            if e["source"] is None:
+                s, en = e["start"], e["end"]
+                hits = [(min(en, r["end"]) - max(s, r["start"]), r["text"])
+                        for r in src_entries
+                        if r["start"] < en and r["end"] > s]
+                if hits:
+                    e["source"] = " / ".join(dict.fromkeys(t for _, t in sorted(hits, reverse=True)))
             if e["source"]:
                 matched += 1
         print(f"📑 對照原文：{source_path}（配對 {matched}/{len(entries)} 條）")

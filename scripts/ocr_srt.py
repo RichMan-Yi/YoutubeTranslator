@@ -14,13 +14,14 @@
 import sys
 import os
 import re
-import tempfile
 
 import cv2
 import numpy as np
-import Quartz
+import objc
 import Vision
-from Foundation import NSURL
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from srt_utils import sec_to_ts as _ts
 
 
 # ---- 可調參數（皆可用環境變數覆蓋，方便不同影片版面）----------------------
@@ -32,31 +33,41 @@ CX_LO = _env("OCR_CX_LO", 0.20)              # 文字框水平中心下限（置
 CX_HI = _env("OCR_CX_HI", 0.80)              # 文字框水平中心上限
 DARK_LUMA = _env("OCR_DARK_LUMA", 70)        # 「暗像素」亮度上限（0–255）
 DARK_FRAC_MIN = _env("OCR_DARK_FRAC_MIN", 0.35)  # 黑底框暗像素比例下限；設 0 停用黑底過濾
-KOREAN_RATIO_MIN = _env("OCR_KOREAN_RATIO_MIN", 0.3)  # 韓文字比例下限（濾符號／拉丁雜訊）
+KOREAN_RATIO_MIN = _env("OCR_KOREAN_RATIO_MIN", 0.3)  # 目標文字比例下限（濾符號／其他語系雜訊）
 LANG = _env("OCR_LANG", "ko-KR")             # Vision 辨識語言
 MIN_CHARS = _env("OCR_MIN_CHARS", 2)         # 去空白後最少字數
 CONF_MIN = _env("OCR_CONF_MIN", 0.3)         # Vision 候選信心下限
+DIFF_SKIP = _env("OCR_DIFF_SKIP", 1.5)       # 字幕帶與上一取樣影格的平均灰階差低於此值 → 沿用上次 OCR 結果；設 0 停用
 CX_RANGE = (CX_LO, CX_HI)
+
+# 目標文字系統（script）：比例過濾與去重比對都以此為準。
+# 預設從 OCR_LANG 推斷，可用 OCR_SCRIPT 明確指定（hangul|latin|kana）。
+_SCRIPT_CHARS = {
+    "hangul": r"가-힣",
+    "latin": r"A-Za-z0-9",
+    "kana": r"぀-ヿ一-鿿",   # 假名＋漢字（日文字幕）
+}
+SCRIPT = _env("OCR_SCRIPT", "") or {"ko": "hangul", "en": "latin", "ja": "kana"}.get(
+    LANG.split("-")[0], "hangul")
+_SCRIPT_RE = re.compile(f"[{_SCRIPT_CHARS[SCRIPT]}]")
 # --------------------------------------------------------------------------
 
 
 def _ocr(img_bgr):
     """對 BGR numpy 影像做 Vision OCR，回傳 [(cx, cy, bbox_norm, text)]。
-    bbox 為 Vision 正規化座標（原點左下）。"""
-    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    cv2.imwrite(tmp.name, img_bgr)
-    tmp.close()
-    try:
-        url = NSURL.fileURLWithPath_(tmp.name)
-        src = Quartz.CGImageSourceCreateWithURL(url, None)
-        cg = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
-        if cg is None:
-            return []
+    bbox 為 Vision 正規化座標（原點左下）。
+    影像以記憶體 PNG bytes 直接餵 Vision，不落地磁碟。
+    整段包在 autorelease pool 裡：長迴圈中 ObjC 物件（CGImage、觀察結果）
+    否則不會釋放，數小時的影片會緩慢漲爆記憶體、被系統 jetsam 收割。"""
+    ok, buf = cv2.imencode(".png", img_bgr)
+    if not ok:
+        return []
+    with objc.autorelease_pool():
         req = Vision.VNRecognizeTextRequest.alloc().init()
         req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
         req.setUsesLanguageCorrection_(True)
-        req.setRecognitionLanguages_([LANG])  # 只認指定語言，避免拉丁雜訊
-        handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, {})
+        req.setRecognitionLanguages_([LANG])  # 只認指定語言，避免其他語系雜訊
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(buf.tobytes(), {})
         ok, _ = handler.performRequests_error_([req], None)
         if not ok or not req.results():
             return []
@@ -68,26 +79,28 @@ def _ocr(img_bgr):
             bb = obs.boundingBox()
             cx = bb.origin.x + bb.size.width / 2
             cy = bb.origin.y + bb.size.height / 2
-            out.append((cx, cy, bb, cand[0].string()))
-        return out
-    finally:
-        os.unlink(tmp.name)
+            # bb 轉純 Python tuple 再帶出 pool，避免 ObjC 物件逃出釋放範圍
+            out.append((cx, cy, (bb.origin.x, bb.origin.y, bb.size.width, bb.size.height),
+                        str(cand[0].string())))
+    return out
 
 
-def _is_korean_text(text):
-    korean = len(re.findall(r"[가-힣]", text))
+def _is_target_text(text):
+    hits = len(_SCRIPT_RE.findall(text))
     total = len(re.sub(r"\s", "", text))
-    return total >= MIN_CHARS and korean / max(total, 1) >= KOREAN_RATIO_MIN
+    return total >= MIN_CHARS and hits / max(total, 1) >= KOREAN_RATIO_MIN
 
 
 def _dark_background(band_bgr, bb):
-    """文字框（含外擴邊界）周邊是否為暗色黑底框。band 原點左上，bb 正規化原點左下。"""
+    """文字框（含外擴邊界）周邊是否為暗色黑底框。band 原點左上，
+    bb 為正規化 (x, y, w, h) tuple、原點左下。"""
     h, w = band_bgr.shape[:2]
-    x0 = int(bb.origin.x * w)
-    x1 = int((bb.origin.x + bb.size.width) * w)
+    bx, by, bw, bh = bb
+    x0 = int(bx * w)
+    x1 = int((bx + bw) * w)
     # Vision y 原點在下，影像 y 原點在上，需翻轉
-    y_top = int((1 - (bb.origin.y + bb.size.height)) * h)
-    y_bot = int((1 - bb.origin.y) * h)
+    y_top = int((1 - (by + bh)) * h)
+    y_bot = int((1 - by) * h)
     pad_x = int(0.02 * w)
     pad_y = int(0.25 * (y_bot - y_top) + 2)
     x0 = max(0, x0 - pad_x); x1 = min(w, x1 + pad_x)
@@ -108,7 +121,7 @@ def _frame_text(band_bgr):
     for cx, cy, bb, text in _ocr(large):
         if not (CX_RANGE[0] <= cx <= CX_RANGE[1]):
             continue
-        if not _is_korean_text(text):
+        if not _is_target_text(text):
             continue
         if DARK_FRAC_MIN > 0 and not _dark_background(band_bgr, bb):
             continue  # 黑底框過濾；DARK_FRAC_MIN=0 時停用（白字無底框的影片）
@@ -118,13 +131,17 @@ def _frame_text(band_bgr):
 
 
 def _same(a, b):
-    # 只比韓文字，忽略標點與空白：合併 OCR 標點抖動造成的相鄰重複，但不誤併不同句
-    only = lambda t: "".join(re.findall(r"[가-힣]", t))
+    # 只比目標文字（忽略標點空白、拉丁不分大小寫）：
+    # 合併 OCR 標點抖動造成的相鄰重複，但不誤併不同句
+    only = lambda t: "".join(_SCRIPT_RE.findall(t)).lower()
     return only(a) == only(b)
 
 
-def extract(video_path, start=0.0, end=None, quiet=False):
-    """OCR 影片字幕。可選 [start, end] 秒窗口（供補洞逐段呼叫）。"""
+def extract(video_path, start=0.0, end=None, quiet=False,
+            checkpoint_path=None, carry=None):
+    """OCR 影片字幕。可選 [start, end] 秒窗口（供補洞逐段呼叫）。
+    checkpoint_path：每完成一條字幕就把（carry＋目前所有 segs）寫入該檔——
+    長片跑數小時，行程若被系統收割（記憶體壓力 jetsam）不會全滅，可 --resume 續跑。"""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         sys.exit(f"無法開啟影片：{video_path}")
@@ -142,57 +159,100 @@ def extract(video_path, start=0.0, end=None, quiet=False):
         print(f"每 {step} 影格取樣（≈{SAMPLE_FPS}fps），字幕帶 y>{band_y}{win}", flush=True)
 
     segs = []
+    carry = list(carry or [])
+
+    def _checkpoint():
+        if checkpoint_path:
+            write_srt(carry + segs, checkpoint_path, quiet=True)
+
     cur_text, cur_start, cur_end = "", None, None
     dt = 1.0 / SAMPLE_FPS
     idx = start_idx
     processed = 0
+    prev_gray, prev_text = None, ""
+    ocr_errors = 0
     while True:
+        if idx % step != 0:
+            # 非取樣影格只 grab（解碼不轉換），跳過 retrieve 的影像複製
+            if not cap.grab():
+                break
+            idx += 1
+            continue
         ret, frame = cap.read()
         if not ret:
             break
         t = idx / vfps
         if end is not None and t > end:
             break
-        if idx % step == 0:
-            text = _frame_text(frame[band_y:, :])
-            if text and cur_text and _same(text, cur_text):
-                cur_end = t
-            elif text:
-                if cur_text:
-                    segs.append((cur_start, cur_end + dt, cur_text))
-                cur_text, cur_start, cur_end = text, t, t
-            else:
-                if cur_text:
-                    segs.append((cur_start, cur_end + dt, cur_text))
-                cur_text, cur_start, cur_end = "", None, None
-            processed += 1
-            if not quiet and processed % 30 == 0:
-                print(f"  {t:6.1f}s ({100*idx/total:4.0f}%)  {text[:40]!r}", flush=True)
+        band = frame[band_y:, :]
+        gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+        # 字幕帶與上一取樣影格幾乎相同 → 沿用上次結果，省掉重複 OCR
+        # （字幕通常停留 2~3 秒，@3fps 同樣內容會被取樣 6~9 次）
+        if DIFF_SKIP > 0 and prev_gray is not None \
+                and cv2.absdiff(gray, prev_gray).mean() < DIFF_SKIP:
+            text = prev_text
+        else:
+            try:
+                text = _frame_text(band)
+            except Exception as exc:  # Vision 偶發失誤不該讓數小時的任務全滅
+                ocr_errors += 1
+                if ocr_errors <= 3 and not quiet:
+                    print(f"  ⚠️ OCR 失誤（{t:.1f}s）：{exc}", flush=True)
+                text = prev_text
+        prev_gray, prev_text = gray, text
+        if text and cur_text and _same(text, cur_text):
+            cur_end = t
+        elif text:
+            if cur_text:
+                segs.append((cur_start, cur_end + dt, cur_text))
+                _checkpoint()
+            cur_text, cur_start, cur_end = text, t, t
+        else:
+            if cur_text:
+                segs.append((cur_start, cur_end + dt, cur_text))
+                _checkpoint()
+            cur_text, cur_start, cur_end = "", None, None
+        processed += 1
+        if not quiet and processed % 30 == 0:
+            print(f"  {t:6.1f}s ({100*idx/max(total,1):4.0f}%)  {text[:40]!r}", flush=True)
         idx += 1
     if cur_text:
         segs.append((cur_start, cur_end + dt, cur_text))
+        _checkpoint()
     cap.release()
-    return segs
+    if ocr_errors and not quiet:
+        print(f"⚠️ 共 {ocr_errors} 次 OCR 失誤（已沿用前一影格結果略過）")
+    return carry + segs
 
 
-def _ts(s):
-    h = int(s // 3600); m = int(s % 3600 // 60); sec = int(s % 60); ms = int(round((s - int(s)) * 1000))
-    return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
-
-
-def write_srt(segs, path):
-    with open(path, "w", encoding="utf-8") as f:
+def write_srt(segs, path, quiet=False):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         for i, (s, e, t) in enumerate(segs, 1):
             f.write(f"{i}\n{_ts(s)} --> {_ts(e)}\n{t}\n\n")
-    print(f"\n寫入 {len(segs)} 條字幕 → {path}")
+    os.replace(tmp, path)  # 原子替換，checkpoint 寫到一半被殺也不會留半個檔
+    if not quiet:
+        print(f"\n寫入 {len(segs)} 條字幕 → {path}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("用法：python3 scripts/ocr_srt.py <影片檔> [輸出.srt]")
-    video = sys.argv[1]
-    out = sys.argv[2] if len(sys.argv) > 2 else os.path.splitext(video)[0] + ".ocr.srt"
-    segments = extract(video)
+    argv = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not argv:
+        sys.exit("用法：python3 scripts/ocr_srt.py <影片檔> [輸出.srt] [--resume]")
+    video = argv[0]
+    out = argv[1] if len(argv) > 1 else os.path.splitext(video)[0] + ".ocr.srt"
+
+    prior, start_at = [], 0.0
+    if "--resume" in sys.argv and os.path.exists(out):
+        from srt_utils import parse_srt
+        ents = parse_srt(out)
+        if ents:
+            # 最後一條可能在被中斷時還沒收尾，丟棄並從它的起點重新 OCR
+            prior = [(e["start"], e["end"], e["text"]) for e in ents[:-1]]
+            start_at = ents[-1]["start"]
+            print(f"▶️ 續跑：沿用 {len(prior)} 條，從 {start_at:.1f}s 繼續")
+
+    segments = extract(video, start=start_at, checkpoint_path=out, carry=prior)
     write_srt(segments, out)
     print("\n前 15 條：")
     for s, e, t in segments[:15]:
