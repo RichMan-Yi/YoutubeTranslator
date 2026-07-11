@@ -33,7 +33,23 @@ def korean_ratio(text):
 
 
 def text_similarity(a, b):
-    """Simple character overlap ratio."""
+    """Simple character overlap ratio.
+
+    latin 模式改比「詞集合」：英文只有 26 個字母，任兩句的字元集合
+    Jaccard 幾乎都 >0.55，會把整片不同句子連鎖合併成巨型區塊；
+    詞級比對才能區分「同句重複取樣」與「不同句」。"""
+    if SCRIPT == "latin":
+        a_words = {w.strip(".,!?:;-'\"").lower() for w in a.split()} - {""}
+        b_words = {w.strip(".,!?:;-'\"").lower() for w in b.split()} - {""}
+        if not a_words or not b_words:
+            return 0
+        inter = len(a_words & b_words)
+        union = len(a_words | b_words)
+        a_norm = re.sub(r"\W+", "", a).lower()
+        b_norm = re.sub(r"\W+", "", b).lower()
+        shorter, longer = sorted((a_norm, b_norm), key=len)
+        substr_ratio = len(shorter) / max(len(longer), 1) if shorter and shorter in longer else 0
+        return max(inter / max(union, 1), substr_ratio)
     a_clean = re.sub(r"\s+", "", a)
     b_clean = re.sub(r"\s+", "", b)
     if not a_clean or not b_clean:
@@ -116,10 +132,8 @@ def merge_entries(entries, gap_threshold=1.2, sim_threshold=0.55):
     for entry in entries[1:]:
         last = current_group[-1]
         time_gap = entry["start"] - last["end"]
-        sim = text_similarity(
-            re.sub(r"\s+", "", entry["text"]),
-            re.sub(r"\s+", "", last["text"])
-        )
+        # 保留空白傳入：latin 模式需要以空白斷詞做詞級比對
+        sim = text_similarity(entry["text"], last["text"])
         if time_gap <= gap_threshold and sim >= sim_threshold:
             current_group.append(entry)
         else:
