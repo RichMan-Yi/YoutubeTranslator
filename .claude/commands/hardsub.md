@@ -9,6 +9,12 @@
 
 取得 URL 後，依序執行以下步驟。每個步驟完成後再繼續下一步，不要一次全部執行。
 
+**工作目錄與續跑**（同 /caption 步驟 0，含長任務先 mark started）：每支影片一個 `processing/<影片名>/`，
+所有檔案放裡面；開工前先 `pipeline_state.py ps` 掃全局（各影片進度／進行中／下一步），
+再 `init`（已有 state.json＝續跑，用 `status` 看單支進度、從第一個未完成步驟接手），每完成一步 `mark`（步驟名：download、detect、audio、demucs、
+whisper、ocr、clean、hallucination、gaps、translate、polish、finalize），
+最後由 `readme` 子命令產 README.md。
+
 ---
 
 ## 步驟 0｜確認是硬字幕（沒有軟字幕可下載）
@@ -25,7 +31,7 @@ yt-dlp --list-subs "<URL>" 2>&1 | grep -iE "Available subtitles|Available automa
 ## 步驟 1｜下載影片
 
 ```bash
-yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "%(title)s.%(ext)s" "<URL>"
+yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "processing/<影片名>/%(title)s.%(ext)s" "<URL>"
 ```
 
 - 下載前完全關閉 Chrome（cookie 資料庫鎖定問題）
@@ -63,7 +69,7 @@ python3 scripts/clean_srt.py "<影片檔名>.ocr.srt" "<影片檔名>.clean.srt"
 ```bash
 ffmpeg -i "<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "audio_<id>.wav" -y
 
-# 人聲分離：≤40 分鐘用 /caption 步驟 3 的內嵌作法；長片用分塊工具
+# 人聲分離：一律用分塊工具（全片 inline 作法已棄用，35 分鐘實測仍 OOM）
 caffeinate -i python3 scripts/demucs_chunked.py "audio_<id>.wav" -o vocals_only.wav
 
 # whisper 全片（語言依影片；韓文帶 glossary prompt）
@@ -142,13 +148,13 @@ python3 scripts/polish_srt.py "<輸出的 .zh-Hant.srt>" --lang zh --source "<�
 
 ## 步驟 7｜整理檔案
 
-今天的**處理日期**作為資料夾名稱（`YYYYMMDD`）：
+今天的**處理日期**作為資料夾名稱（`YYYYMMDD`）。mark finalize、產 README、搬整個工作目錄：
 
 ```bash
-mkdir -p output/<YYYYMMDD>
-mv "<影片檔>" "<影片檔名>.zh-Hant.srt" output/<YYYYMMDD>/
-mv "<影片檔名>.ocr.srt" "<影片檔名>.clean.srt" output/<YYYYMMDD>/
-mv audio_<id>.wav vocals_only.wav vocals_only.srt output/<YYYYMMDD>/   # 若存在
+python3 scripts/pipeline_state.py mark "processing/<影片名>" finalize --output "<影片檔名>.zh-Hant.srt"
+python3 scripts/pipeline_state.py readme "processing/<影片名>" > "processing/<影片名>/README.md"
+mkdir -p "output/<YYYYMMDD>"
+mv "processing/<影片名>" "output/<YYYYMMDD>/<影片名>"
 ```
 
-確認根目錄已清空。完成後回報：影片標題、OCR 條數、補洞條數、最終字幕條數。
+確認 `processing/` 已清空（state.json 隨資料夾保留，作為處理紀錄）。完成後回報：影片標題、OCR 條數、補洞條數、最終字幕條數。

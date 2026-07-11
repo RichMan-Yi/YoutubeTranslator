@@ -124,6 +124,27 @@ def recover_whisper(wav_path, gaps, pad=1.0, lang="ko"):
 
     prompt = build_prompt()
     data, sr = sf.read(wav_path)
+
+    def transcribe(clip, use_prompt):
+        result = mlx_whisper.transcribe(
+            clip,
+            path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
+            language=lang or None,
+            condition_on_previous_text=False,
+            no_speech_threshold=1.0,          # 關閉 no-speech 門檻：強制辨識
+            compression_ratio_threshold=1.8,
+            initial_prompt=(prompt or None) if use_prompt else None,
+        )
+        segs = []
+        for seg in result["segments"]:
+            text = seg["text"].strip()
+            # 強制辨識最容易產幻覺，補回前先過幻覺檢查；
+            # 純數字／符號（如音樂段吐出的「1」）也不是對白，直接丟
+            if not text or is_hallucination(text) or not re.search(r"[^\W\d_]", text):
+                continue
+            segs.append({"start": seg["start"], "end": seg["end"], "text": text})
+        return segs
+
     new = []
     for i, (s, e) in enumerate(gaps, 1):
         a, b = max(0, s-pad), e+pad
@@ -131,21 +152,22 @@ def recover_whisper(wav_path, gaps, pad=1.0, lang="ko"):
         with tempfile.TemporaryDirectory() as td:
             clip = os.path.join(td, "clip.wav")
             sf.write(clip, data[int(a*sr):int(b*sr)], sr)
-            result = mlx_whisper.transcribe(
-                clip,
-                path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
-                language=lang or None,
-                condition_on_previous_text=False,
-                no_speech_threshold=1.0,          # 關閉 no-speech 門檻：強制辨識
-                compression_ratio_threshold=1.8,
-                initial_prompt=prompt or None,
-            )
-        for seg in result["segments"]:
-            text = seg["text"].strip()
-            # 強制辨識最容易產幻覺，補回前先過幻覺檢查
-            if not text or is_hallucination(text):
-                continue
-            new.append({"start": seg["start"]+a, "end": seg["end"]+a, "text": text})
+            segs = transcribe(clip, use_prompt=True)
+            # initial_prompt 在音樂背景音訊上會誘發提前終止——兩種塌陷型態：
+            # ① 只吐一小段就停（覆蓋率低）② 單一 segment 蓋滿整窗但只有一句話（文字密度低）。
+            # 疑似塌陷就去 prompt 重試，取辨識出較多文字者。
+            cov = sum(g["end"]-g["start"] for g in segs) / max(b-a, 1e-6)
+            chars = sum(len(g["text"]) for g in segs)
+            density = chars / max(b-a, 1e-6)          # 正常語速 ≥2 字/秒
+            if prompt and (cov < 0.4 or density < 1.5):
+                retry = transcribe(clip, use_prompt=False)
+                rchars = sum(len(g["text"]) for g in retry)
+                if rchars > chars:
+                    print(f"    prompt 塌陷（覆蓋 {cov:.0%}、密度 {density:.1f} 字/s；"
+                          f"重試 {chars}→{rchars} 字），改用無 prompt 結果", flush=True)
+                    segs = retry
+        for g in segs:
+            new.append({"start": g["start"]+a, "end": g["end"]+a, "text": g["text"]})
     return new
 
 

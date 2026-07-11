@@ -4,12 +4,47 @@
 
 ---
 
+## 步驟 0｜工作目錄與續跑（state.json）
+
+**每支影片一個工作目錄** `processing/<影片名>/`，所有檔案（影片、音訊、各階段 srt）都放裡面，
+根目錄保持乾淨。目錄裡的 `state.json` 是進度帳本，讓中斷（當機、jetsam、/clear）後能從斷點續跑。
+
+**開始前先檢查是否為續跑**：先用 `ps` 掃全局（列出所有工作目錄的進度、進行中與下一步），
+若 `processing/` 下已有此影片的目錄（或使用者說「繼續」），再用 `status` 看單支細節、
+從第一個未完成步驟接手（`current` 欄位＝目前該用的主 srt）：
+
+```bash
+python3 scripts/pipeline_state.py ps                        # 全局：各影片進度／進行中／下一步
+python3 scripts/pipeline_state.py status "processing/<影片名>"   # 單支：完整步驟帳本
+```
+
+新影片則先取得標題並建立帳本：
+
+```bash
+TITLE=$(yt-dlp --cookies-from-browser chrome --print title "<URL>")
+python3 scripts/pipeline_state.py init "processing/$TITLE" --url "<URL>" --id "<影片ID>" --title "$TITLE"
+```
+
+**之後每完成一個步驟就 mark 一次**（`--current` 帶該步驟後的主 srt；沒跑的步驟標 skipped）：
+
+```bash
+python3 scripts/pipeline_state.py mark "processing/<影片名>" <步驟名> --output <產出檔> [--current <主srt>] [--note 備註]
+```
+
+步驟名對照：download、detect、audio、demucs、whisper、hallucination、gaps、translate、polish、finalize。
+
+**長任務（demucs、whisper、ocr、translate 等分鐘級以上）啟動前先 `mark <步驟> --status started`**，
+完成後再 mark done 覆蓋。這樣 crash 後續跑能分辨「跑到一半（可能有部分產出、可 --resume）」
+和「還沒開始」。started 狀態在 status 顯示為 🔄。
+
+---
+
 ## 步驟 1｜下載影片
 
 使用 `--cookies-from-browser chrome` 帶入登入 cookie，才能取得需要登入才開放的高畫質（如 1080p/4K、會員限定）影片：
 
 ```bash
-yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "%(title)s.%(ext)s" "<URL>"
+yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "processing/<影片名>/%(title)s.%(ext)s" "<URL>"
 ```
 
 - 下載前請完全關閉 Chrome，否則 cookie 資料庫可能被鎖定而讀取失敗
@@ -38,54 +73,31 @@ python3 scripts/detect_hardsub.py "<影片檔>"
 | 有硬字幕，字幕語言≠語音語言，覆蓋率低且無字幕區為音樂（演唱會） | 改走 **/livesub** |
 | 有硬字幕，字幕語言≠語音語言，無字幕區仍有大量對話 | 繼續本流程，但翻譯時加 `--ref <OCR字幕.srt>` 融合 |
 
+決定後記錄路由：`python3 scripts/pipeline_state.py set "processing/<影片名>" --route <caption|hardsub|livesub>`
+
 ---
 
 ## 步驟 2｜提取音訊
 
 ```bash
-ffmpeg -i "<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "audio_<id>.wav" -y
+ffmpeg -i "processing/<影片名>/<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "processing/<影片名>/audio_<id>.wav" -y
 ```
 
 ---
 
 ## 步驟 3｜人聲分離
 
-一律執行，無論影片類型。
-⚠️ **長片（>40 分鐘）不可用下方的全片作法**——split=True 仍會把整條輸入/輸出張量駐留 RAM，
-2 小時實測撐爆 16GB。長片改用分塊工具（記憶體有界、逐塊寫檔）：
+一律執行，無論影片類型、無論長短，都用分塊工具（記憶體有界、逐塊寫檔、邊界 crossfade）：
 
 ```bash
-caffeinate -i python3 scripts/demucs_chunked.py "audio_<id>.wav" -o vocals_only.wav
+caffeinate -i python3 scripts/demucs_chunked.py "processing/<影片名>/audio_<id>.wav" -o "processing/<影片名>/vocals_only.wav"
 ```
 
-短片（≤40 分鐘）用以下內嵌作法：
-
-```python
-python3 -c "
-import torch, soundfile as sf
-import torchaudio.functional as TF
-from demucs.pretrained import get_model
-from demucs.apply import apply_model
-
-model = get_model('htdemucs')
-model.eval()
-data, sr = sf.read('audio_<id>.wav')
-wav = torch.from_numpy(data.T).float()
-if wav.dim() == 1:
-    wav = wav.unsqueeze(0).repeat(2, 1)
-wav = wav.unsqueeze(0)
-if sr != model.samplerate:
-    wav = TF.resample(wav.squeeze(0), sr, model.samplerate).unsqueeze(0)
-with torch.no_grad():
-    # split=True：分段處理。預設 False 會把整條音軌一次進模型，
-    # 長片在 16GB 記憶體上會大量 swap 甚至 OOM（htdemucs 訓練 segment 僅約 8 秒）
-    sources = apply_model(model, wav, split=True, overlap=0.25)
-vocals_idx = model.sources.index('vocals')
-vocals = sources[0, vocals_idx].mean(0)
-vocals_16k = TF.resample(vocals, model.samplerate, 16000)
-sf.write('vocals_only.wav', vocals_16k.numpy(), 16000)
-"
-```
+⚠️ **全片 inline 作法（一次讀整條音軌進 apply_model）已棄用**：實際峰值記憶體遠高於
+「85MB/分鐘」的帳面估算（resample 副本、padding、Metal 配置行為都不在模型裡），
+35 分鐘影片在帳面 12GB 可用的情況下實測仍兩度被 jetsam 收割。
+分塊處理峰值只由塊長決定、與影片總長無關，速度實測約 4.9x 即時，品質無可聞差異。
+記憶體緊張時可用較短塊長（如 `--chunk 300`，預設 600 秒）。
 
 輸出為 `vocals_only.wav`。whisper 的輸入改用此檔。
 
@@ -98,10 +110,10 @@ sf.write('vocals_only.wav', vocals_16k.numpy(), 16000)
 （團名、成員名、`_whisper_only` 的韓文詞），讓 whisper 偏向正確拼出專有名詞：
 
 ```bash
-caffeinate -i mlx_whisper "vocals_only.wav" \
+caffeinate -i mlx_whisper "processing/<影片名>/vocals_only.wav" \
   --model mlx-community/whisper-large-v3-mlx \
   --output-format srt \
-  --output-dir . \
+  --output-dir "processing/<影片名>" \
   --language Korean \
   --condition-on-previous-text False \
   --no-speech-threshold 0.3 \
@@ -234,18 +246,18 @@ python3 scripts/polish_srt.py "<輸出的 .zh-Hant.srt>" --lang zh \
 
 ## 步驟 6｜整理檔案
 
-今天的日期作為資料夾名稱（格式 `YYYYMMDD`，使用**處理日期**，不用上傳日期）：
+今天的日期作為資料夾名稱（格式 `YYYYMMDD`，使用**處理日期**，不用上傳日期）。
+先 mark finalize（`--output` 帶最終字幕檔名，README 會引用），
+再由 state.json 產生 README，最後把整個工作目錄搬進 output：
 
 ```bash
-mkdir -p output/<YYYYMMDD>
-mv "<影片檔>" output/<YYYYMMDD>/
-mv "<影片檔名>.zh-Hant.srt" output/<YYYYMMDD>/
-mv "audio_<id>.wav" output/<YYYYMMDD>/
-mv "audio_<id>.srt" output/<YYYYMMDD>/   # 若存在
-mv "vocals_only.wav" output/<YYYYMMDD>/  # 若存在
+python3 scripts/pipeline_state.py mark "processing/<影片名>" finalize --output "<影片檔名>.zh-Hant.srt"
+python3 scripts/pipeline_state.py readme "processing/<影片名>" > "processing/<影片名>/README.md"
+mkdir -p "output/<YYYYMMDD>"
+mv "processing/<影片名>" "output/<YYYYMMDD>/<影片名>"
 ```
 
-確認根目錄已清空（只剩 CLAUDE.md、output/、.claude/ 等）。
+確認 `processing/` 已清空（state.json 隨資料夾保留，作為處理紀錄）。
 
 ---
 

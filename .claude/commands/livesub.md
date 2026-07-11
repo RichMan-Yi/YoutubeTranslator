@@ -7,12 +7,17 @@
 
 依序執行，每步完成後再繼續。長任務全部掛背景（`run_in_background`）＋`caffeinate`。
 
+**工作目錄與續跑**（同 /caption 步驟 0，含長任務先 mark started）：每支影片一個 `processing/<影片名>/`，
+所有檔案放裡面；開工前先 `pipeline_state.py ps` 掃全局（各影片進度／進行中／下一步），
+再 `init`（已有 state.json＝續跑，用 `status` 看單支進度、從第一個未完成步驟接手），每完成一步 `mark`（步驟名：download、detect、ocr、clean、
+windows、translate、polish、crosscheck、finalize），最後由 `readme` 子命令產 README.md。
+
 ---
 
 ## 步驟 1｜下載與偵察
 
 ```bash
-yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "%(title)s.%(ext)s" "<URL>"
+yt-dlp --cookies-from-browser chrome -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" -o "processing/<影片名>/%(title)s.%(ext)s" "<URL>"
 python3 scripts/detect_hardsub.py "<影片檔>"   # 確認字幕語言與覆蓋率
 ```
 
@@ -46,7 +51,7 @@ ffmpeg -i "<影片檔>" -vn -ar 16000 -ac 1 -c:a pcm_s16le "audio_<id>.wav" -y
 
 ## 步驟 4｜按窗聽寫（demucs＋whisper 只跑字幕窗口）
 
-⚠️ **不要全片 demucs**（>40 分鐘會撐爆記憶體）、**不要全片 whisper**（音樂段大量幻覺）。
+⚠️ **不要全片 inline demucs**（該作法已棄用，35 分鐘實測即 OOM；需要全片時用 `demucs_chunked.py`）、**不要全片 whisper**（音樂段大量幻覺）。
 
 ```bash
 caffeinate -i python3 scripts/transcribe_windows.py \
@@ -103,7 +108,8 @@ python3 scripts/crosscheck_srt.py "<潤稿後 .srt>" "<影片檔名>.clean.srt"
 
 ## 步驟 8｜整理檔案
 
-處理日期資料夾（`YYYYMMDD`）：影片、最終 `<影片檔名>.zh-Hant.srt`、
-`.ocr.srt`／`.clean.srt`／`.windows.srt` 中間檔、音訊。確認根目錄清空。
+處理日期資料夾（`YYYYMMDD`）。mark finalize（`--output` 帶最終字幕檔名）、
+`pipeline_state.py readme` 產 README.md，然後 `mv "processing/<影片名>" "output/<YYYYMMDD>/<影片名>"`。
+確認 `processing/` 已清空（state.json 隨資料夾保留，作為處理紀錄）。
 
 完成後回報：影片標題、OCR 條數、窗口數與聽寫分鐘數、最終字幕條數、人工修正摘要。

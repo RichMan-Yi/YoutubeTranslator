@@ -1,5 +1,6 @@
 # 所有產出（影片、音訊、字幕）
 output/
+processing/
 
 # Python
 __pycache__/

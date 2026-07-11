@@ -18,8 +18,20 @@
 
 ## 注意事項
 
+### 工作目錄與續跑（processing/＋state.json）
+處理中的影片放 `processing/<影片名>/`（所有中間檔集中、根目錄保持乾淨），
+目錄內 `state.json` 由 `scripts/pipeline_state.py` 維護（init／mark／set／status／readme／ps）：
+記 URL、路由決策、每步驟完成狀態與「目前主 srt」。**每完成一步就 mark**——
+任何中斷（當機、jetsam、/clear）後用 `status` 看進度、從第一個未完成步驟續跑。
+為什麼不用檔案存在推斷進度：分不出「跑過但無產出（如無幻覺）」和「還沒跑」，
+路由與主檔指標也需要顯式記錄。完工後 `readme` 子命令產 README.md、
+整個目錄搬進 `output/<日期>/`（state.json 保留當處理紀錄）。
+
 ### 日期資料夾
 使用**處理日期**（下載並製作字幕當天），不使用 YouTube 上傳日期或影片內容日期。
+日期資料夾下**每支影片建立獨立子資料夾**（名稱＝影片名），同一天多支影片不可混放。
+每個影片子資料夾內放 `README.md`：原始連結（URL）、處理日期、使用流程、最終字幕檔名與條數。
+長期保留的成品另有 `output/permanent/`（同樣每影片一個子資料夾）。
 
 ### demucs 採樣率
 ffmpeg 輸出的 `audio_<id>.wav` 是 16kHz，但 demucs（htdemucs）需要 44.1kHz。
@@ -29,10 +41,15 @@ ffmpeg 輸出的 `audio_<id>.wav` 是 16kHz，但 demucs（htdemucs）需要 44.
 ### demucs 分段處理
 `apply_model` 預設 `split=False`，會把整條音軌一次餵進模型；htdemucs 訓練 segment 僅約 8 秒，
 長片在 16GB 記憶體上會大量 swap 甚至 OOM。**必須帶 `split=True, overlap=0.25`**（demucs CLI 內部亦如此）。
-⚠️ **split=True 只解決模型運算記憶體**——整條輸入／輸出張量（四軌 ≈85MB/分鐘）仍全駐 RAM，
-**超過約 40 分鐘的影片不可全片 demucs**（2 小時實測直接撐爆 16GB）。長片改用：
+⚠️ **全片 inline 作法（整條音軌一次進 apply_model）已棄用，不設時長門檻**：
+split=True 只解決模型運算記憶體，整條輸入／輸出張量仍全駐 RAM，且實際峰值遠高於
+「四軌 ≈85MB/分鐘」的帳面估算（resample 副本、padding、Metal 配置行為都不在模型裡）——
+2 小時實測撐爆 16GB，**35 分鐘影片在帳面 12GB 可用時實測仍兩度被 jetsam 收割**。
+動態算「可用記憶體→安全時長」不可行：估算模型已知會低估，且可用記憶體跑到一半就會變。
+一律改用（峰值只由塊長決定、與影片總長無關）：
 - 有硬字幕地圖 → `transcribe_windows.py --demucs`（按窗分段）
-- 需要全片 → `demucs_chunked.py`（10 分鐘一塊、邊界 crossfade、逐塊寫檔，記憶體有界）
+- 需要全片 → `demucs_chunked.py`（預設 600 秒一塊、邊界 crossfade、逐塊寫檔；
+  實測約 4.9x 即時、品質無可聞差異；記憶體緊張時 `--chunk 300`）
 
 ### demucs 儲存音訊
 `torchaudio.save` 在新版本需要 TorchCodec，容易出現 dylib 載入失敗。
@@ -81,6 +98,10 @@ whisper 在配樂／intro montage 段會把語音判為 no-speech **整段丟棄
   `recover_gaps.py` 改用 `soundfile` 讀 wav 再傳 tensor 給 `get_speech_timestamps` 規避。
 - **不要靠調 whisper 門檻解決漏聽**：降 `no-speech-threshold`／`logprob-threshold` 會把
   真正的音樂誤當語音、狂產幻覺，淨損失。補聽（VAD＋重跑／OCR）才是正解。
+- ⚠️ **initial_prompt 會在音樂背景音訊上誘發提前終止**（整窗 15 秒只吐一句就停，
+  KBS 廣播開場白實測 13 字 vs 去 prompt 後 103 字）。`recover_gaps.py` 已內建防護：
+  帶 prompt 結果覆蓋率 <40% 或文字密度 <1.5 字/秒時，自動去 prompt 重試、取文字較多者；
+  純數字／符號的補回段（音樂誤判）也會自動丟棄。
 - 輸出 `.recovered.srt`（原字幕＋補回，合併重編號）。OCR 補回的抖動碎片，
   `recover_gaps.py` **只對補回段內部跑 clean_srt 清理**、原 whisper 字幕不碰。
 - ⚠️ **clean_srt.py 只能套純 OCR 產出**：它的短句(min_duration)／雜訊(is_noise)過濾
