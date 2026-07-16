@@ -29,6 +29,11 @@ import soundfile as sf
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from srt_utils import parse_srt, sec_to_ts as ts
 
+# retranscribe_hallucinations.py 重跑失敗時蓋的佔位符——它有可能蓋錯（該段其實是
+# 被音樂干擾的對話），所以不列入「已有字幕」的覆蓋範圍，交由 VAD 仲裁：
+# 真音樂 → VAD 無人聲、佔位符保留；有對話 → 當漏洞補回、佔位符撤下
+PLACEHOLDER_RE = re.compile(r"^[（(]\s*(音樂|음악|music)\s*[)）]$", re.IGNORECASE)
+
 
 # ---------- SRT ----------
 def write_srt(cues, path):
@@ -211,12 +216,17 @@ def main():
     ap.add_argument("-o", "--output")
     args = ap.parse_args()
 
-    cues = parse_srt(args.srt)
+    all_cues = parse_srt(args.srt)
+    cues, placeholders = [], []
+    for c in all_cues:
+        (placeholders if PLACEHOLDER_RE.match(c["text"].strip()) else cues).append(c)
+    if placeholders:
+        print(f"ℹ️ {len(placeholders)} 條（音樂）佔位符不列入覆蓋範圍，交由 VAD 仲裁")
     speech = vad_speech(args.wav)
     gaps = find_gaps(cues, speech, args.min_gap)
 
     total = sum(e-s for s, e in gaps)
-    print(f"\n📊 現有 {len(cues)} 條字幕；偵測到 {len(gaps)} 個漏洞，共 {total:.1f}s：")
+    print(f"\n📊 現有 {len(all_cues)} 條字幕；偵測到 {len(gaps)} 個漏洞，共 {total:.1f}s：")
     for s, e in gaps:
         print(f"   {ts(s)} → {ts(e)}  （{e-s:.1f}s）")
 
@@ -238,9 +248,15 @@ def main():
         new = clean_recovered(new)   # 合併 OCR 閃動碎片（只清補回段，原字幕不動）
     print(f"➕ 補回 {len(new)} 條字幕")
 
+    # 佔位符若被補回內容覆蓋，代表原本蓋掉的是真對話 → 撤下；否則保留（真音樂）
+    kept = [p for p in placeholders
+            if not any(n["start"] < p["end"] and n["end"] > p["start"] for n in new)]
+    if len(kept) < len(placeholders):
+        print(f"🗑 撤下 {len(placeholders)-len(kept)} 條被補回內容覆蓋的（音樂）佔位符")
+
     out = args.output or (os.path.splitext(args.srt)[0] + ".recovered.srt")
-    write_srt(cues + new, out)
-    print(f"✅ 合併輸出 → {out}（{len(cues)+len(new)} 條）")
+    write_srt(cues + kept + new, out)
+    print(f"✅ 合併輸出 → {out}（{len(cues)+len(kept)+len(new)} 條）")
 
 
 if __name__ == "__main__":

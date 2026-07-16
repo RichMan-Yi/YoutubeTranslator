@@ -121,6 +121,16 @@ def main():
         print(f"🔁 重聽 {s2t(seg_start)} → {s2t(seg_end)}（{j - i} 條幻覺）…")
         new_segs = retranscribe(audio_path, seg_start, seg_end, language, initial_prompt,
                                 clamp=(hal_start, hal_end))
+        # 音樂背景片段的解碼常觸發溫度回退（採樣、非確定性），單次重跑可能整段
+        # 又塌成幻覺被濾光；initial_prompt 也會誘發提前終止（同 recover_gaps 的坑）。
+        # 給（音樂）定論前先「去 prompt」再試一次，取文字較多者。
+        chars = sum(len(s["text"]) for s in new_segs)
+        if chars < (hal_end - hal_start) * 1.5:
+            print("   ↳ 結果過少，去 prompt 重試…")
+            retry = retranscribe(audio_path, seg_start, seg_end, language, "",
+                                 clamp=(hal_start, hal_end))
+            if sum(len(s["text"]) for s in retry) > chars:
+                new_segs = retry
         if new_segs:
             print(f"   ↳ 救回 {len(new_segs)} 條")
             output.extend(new_segs)
