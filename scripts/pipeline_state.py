@@ -95,6 +95,10 @@ def main():
     p = sub.add_parser("ps", help="掃描所有工作目錄，列出進行中／下一步（即時視圖，無第二份資料）")
     p.add_argument("root", nargs="?", default="processing")
 
+    p = sub.add_parser("get", help="印出單一步驟的狀態（unstarted|started|done|skipped），供腳本判斷續跑")
+    p.add_argument("dir")
+    p.add_argument("step")
+
     p = sub.add_parser("readme")
     p.add_argument("dir")
 
@@ -164,6 +168,11 @@ def main():
             print(f"    進度 {done}/{len(steps)}"
                   + (f"｜🔄 {'、'.join(running)}" if running else "")
                   + (f"｜下一步：{nxt}" if nxt and not running else ""))
+
+    elif a.cmd == "get":
+        st = load(a.dir)
+        s = st["steps"].get(a.step)
+        print(s["status"] if s else "unstarted")
 
     elif a.cmd == "readme":
         st = load(a.dir)
