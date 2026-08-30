@@ -77,6 +77,20 @@ split=True 只解決模型運算記憶體，整條輸入／輸出張量仍全駐
   它是誤蓋 `（音樂）` 的最後防線）
 - `scripts/translate_srt.py` 翻譯時會把殘留的幻覺合併為一條 `（音樂）`
 
+### 硬字幕偵測（detect_hardsub.py）
+`scripts/detect_hardsub.py` 是路由用的偵測器：抽 16 格、對**底部字幕帶**分別跑 ko／ja／en
+Vision OCR，套「置中＋script 比例」過濾後統計命中率，回報覆蓋率與路由建議。
+- **靠 macOS Vision（PyObjC）**：跟 `ocr_srt.py` 同一顆 OCR 引擎，**只能在 Mac 跑**
+  （換平台要改 PaddleOCR／Tesseract）。
+- ⚠️ **只掃底部 30% 帶＋水平置中**：故只認得「畫面正下方置中」的字幕。回報的**覆蓋率＝
+  底部帶命中格數／總格數，不等於畫面上字幕總量**。字幕散在各處的綜藝／vlog（頂部標籤、
+  側邊字卡、全螢幕 gag、非置中說話者標籤）會被**嚴重低估、甚至誤判無字幕**。
+- **懷疑有 off-band 字幕時**（覆蓋率偏低、或影片本來就是重編輯綜藝）：用全畫面 OCR
+  逐格掃描（對整格 OCR、印出每個文字塊的正規化 cx/cy 與九宮格區塊）核對真實分佈，
+  再決定要不要放寬 `OCR_BAND_RATIO`／`OCR_CX_LO/HI`／`OCR_DARK_FRAC_MIN`。
+  ⚠️ 放寬位置過濾會同時收進大量實景招牌雜訊（店招、車站告示、廣告），需搭配黑底框
+  或人工分辨「編輯字卡 vs 背景招牌」。
+
 ### 硬字幕 OCR（/hardsub）
 `scripts/ocr_srt.py` 用 macOS Vision 從畫面下方字幕帶 OCR 出韓文硬字幕。
 - **必須用 accurate level**（`VNRequestTextRecognitionLevelAccurate`）：fast level 只支援拉丁字母，
@@ -91,6 +105,14 @@ split=True 只解決模型運算記憶體，整條輸入／輸出張量仍全駐
 - 版面不同（字幕非置中／非黑底／非韓文）時調 `ocr_srt.py` 頂部參數。
 - `ocr_srt.py` 參數皆可用 `OCR_*` 環境變數覆蓋（如 `OCR_DARK_FRAC_MIN=0` 停用黑底過濾、
   `OCR_BAND_RATIO`、`OCR_CX_LO/HI`、`OCR_LANG`），`extract()` 也支援 `start`/`end` 時窗。
+- **浮水印／logo 剔除**（`OCR_WATERMARK_FRAC`，預設 0.6，設 >1 停用）：放寬位置過濾
+  （`OCR_CX_LO=0` 或 `OCR_BAND_RATIO` 拉高）掃全畫面時，固定不動的節目 logo／頻道浮水印／
+  `출처:…` 來源標註會被收進來；本機制統計「同位置＋同文字」出現於 ≥ 該比例取樣影格者判為
+  浮水印剔除。**刻意只用精確文字比對**：真字幕文字持續變化、絕不會觸發，故對正常流程零風險
+  （band-only 時通常沒有浮水印命中，輸出與加此功能前完全一致）。
+  ⚠️ **限制**：OCR 讀不穩的美術字 logo（同一 logo 每格辨識成 원희는／원희=스／저희는…）
+  因無穩定文字鍵而抓不到；不改用「純位置」判定是因為真字幕也位置固定，純位置會誤刪對白
+  （誤刪對白遠比殘留 logo 雜訊嚴重）。這種 logo 仍需人工或事後清。
 
 ### whisper 漏聽偵測與補聽
 whisper 在配樂／intro montage 段會把語音判為 no-speech **整段丟棄**（時間碼直接跳過），

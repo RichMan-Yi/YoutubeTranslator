@@ -14,6 +14,7 @@
 import sys
 import os
 import re
+from collections import Counter
 
 import cv2
 import numpy as np
@@ -38,6 +39,7 @@ LANG = _env("OCR_LANG", "ko-KR")             # Vision 辨識語言
 MIN_CHARS = _env("OCR_MIN_CHARS", 2)         # 去空白後最少字數
 CONF_MIN = _env("OCR_CONF_MIN", 0.3)         # Vision 候選信心下限
 DIFF_SKIP = _env("OCR_DIFF_SKIP", 1.5)       # 字幕帶與上一取樣影格的平均灰階差低於此值 → 沿用上次 OCR 結果；設 0 停用
+WATERMARK_FRAC = _env("OCR_WATERMARK_FRAC", 0.6)  # 同位置同文字出現於 ≥ 此比例取樣影格 → 判為浮水印／logo 剔除；設 >1 停用
 CX_RANGE = (CX_LO, CX_HI)
 
 # 目標文字系統（script）：比例過濾與去重比對都以此為準。
@@ -113,8 +115,9 @@ def _dark_background(band_bgr, bb):
     return dark_frac >= DARK_FRAC_MIN
 
 
-def _frame_text(band_bgr):
-    """回傳該影格字幕帶內、通過過濾的字幕文字（多行由上而下串接）。"""
+def _frame_blocks(band_bgr):
+    """回傳該影格字幕帶內、通過過濾的文字塊 [(cy, cx, text)]（cy 大＝視覺上方）。
+    保留每塊的位置，供浮水印偵測（同位置同文字反覆出現）逐塊剔除。"""
     large = cv2.resize(band_bgr, (band_bgr.shape[1] * UPSCALE, band_bgr.shape[0] * UPSCALE),
                        interpolation=cv2.INTER_CUBIC)
     kept = []
@@ -125,9 +128,48 @@ def _frame_text(band_bgr):
             continue
         if DARK_FRAC_MIN > 0 and not _dark_background(band_bgr, bb):
             continue  # 黑底框過濾；DARK_FRAC_MIN=0 時停用（白字無底框的影片）
-        kept.append((cy, text))
+        kept.append((cy, cx, text))
     kept.sort(key=lambda b: -b[0])  # cy 大 = 視覺上方，先輸出
-    return " ".join(t for _, t in kept).strip()
+    return kept
+
+
+def _join_blocks(blocks):
+    """把 [(cy, cx, text)] 串成一條字幕文字。"""
+    return " ".join(t for _, _, t in blocks).strip()
+
+
+def _frame_text(band_bgr):
+    """回傳該影格字幕帶內、通過過濾的字幕文字（多行由上而下串接）。"""
+    return _join_blocks(_frame_blocks(band_bgr))
+
+
+def _wm_key(block):
+    """浮水印比對鍵：位置量化到 0.1 桶（容忍抖動）＋只比目標文字（忽略標點空白）。"""
+    cy, cx, text = block
+    only = "".join(_SCRIPT_RE.findall(text)).lower()
+    return (round(cx, 1), round(cy, 1), only)
+
+
+def _build_segments(samples, drop_keys, dt):
+    """由 [(t, [blocks])] 重建字幕段落，過程中剔除 drop_keys 中的浮水印塊。
+    與串流時相同的相鄰合併規則（_same），確保過濾前後段落切分一致。"""
+    segs = []
+    cur_text, cur_start, cur_end = "", None, None
+    for t, blocks in samples:
+        text = _join_blocks([b for b in blocks if _wm_key(b) not in drop_keys])
+        if text and cur_text and _same(text, cur_text):
+            cur_end = t
+        elif text:
+            if cur_text:
+                segs.append((cur_start, cur_end + dt, cur_text))
+            cur_text, cur_start, cur_end = text, t, t
+        else:
+            if cur_text:
+                segs.append((cur_start, cur_end + dt, cur_text))
+            cur_text, cur_start, cur_end = "", None, None
+    if cur_text:
+        segs.append((cur_start, cur_end + dt, cur_text))
+    return segs
 
 
 def _same(a, b):
@@ -169,8 +211,10 @@ def extract(video_path, start=0.0, end=None, quiet=False,
     dt = 1.0 / SAMPLE_FPS
     idx = start_idx
     processed = 0
-    prev_gray, prev_text = None, ""
+    prev_gray, prev_blocks = None, []
     ocr_errors = 0
+    samples = []              # [(t, blocks)]，供結尾浮水印偵測與過濾重建
+    block_hist = Counter()    # 浮水印鍵 → 出現的取樣影格數
     while True:
         if idx % step != 0:
             # 非取樣影格只 grab（解碼不轉換），跳過 retrieve 的影像複製
@@ -190,16 +234,22 @@ def extract(video_path, start=0.0, end=None, quiet=False,
         # （字幕通常停留 2~3 秒，@3fps 同樣內容會被取樣 6~9 次）
         if DIFF_SKIP > 0 and prev_gray is not None \
                 and cv2.absdiff(gray, prev_gray).mean() < DIFF_SKIP:
-            text = prev_text
+            blocks = prev_blocks
         else:
             try:
-                text = _frame_text(band)
+                blocks = _frame_blocks(band)
             except Exception as exc:  # Vision 偶發失誤不該讓數小時的任務全滅
                 ocr_errors += 1
                 if ocr_errors <= 3 and not quiet:
                     print(f"  ⚠️ OCR 失誤（{t:.1f}s）：{exc}", flush=True)
-                text = prev_text
-        prev_gray, prev_text = gray, text
+                blocks = prev_blocks
+        prev_gray, prev_blocks = gray, blocks
+        samples.append((t, blocks))
+        for k in {_wm_key(b) for b in blocks}:   # 每格每鍵只計一次
+            block_hist[k] += 1
+        text = _join_blocks(blocks)
+        # 串流 checkpoint 用「全部塊」的文字（含潛在浮水印）：崩潰續跑的保命檔，
+        # 浮水印過濾只在完整跑完時套用，不影響 --resume 的正確性
         if text and cur_text and _same(text, cur_text):
             cur_end = t
         elif text:
@@ -222,7 +272,21 @@ def extract(video_path, start=0.0, end=None, quiet=False,
     cap.release()
     if ocr_errors and not quiet:
         print(f"⚠️ 共 {ocr_errors} 次 OCR 失誤（已沿用前一影格結果略過）")
-    return carry + segs
+
+    # 浮水印／logo 剔除：同位置同文字出現於 ≥ WATERMARK_FRAC 比例取樣影格（且 ≥10 格）→ 判為浮水印。
+    # 真字幕文字持續變化，不會有單一（位置＋文字）霸佔大半影格；設 WATERMARK_FRAC>1 停用。
+    n = len(samples)
+    drop = set()
+    if WATERMARK_FRAC <= 1 and n >= 10:
+        floor = max(10, n * WATERMARK_FRAC)
+        drop = {k for k, c in block_hist.items() if c >= floor and k[2]}
+    if not drop:
+        return carry + segs
+    filtered = _build_segments(samples, drop, dt)
+    if not quiet:
+        print(f"🚱 浮水印剔除 {len(drop)} 種固定文字（{len(segs)}→{len(filtered)} 條）："
+              f"{'、'.join(sorted({k[2] for k in drop}))[:80]}")
+    return carry + filtered
 
 
 def write_srt(segs, path, quiet=False):
